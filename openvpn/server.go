@@ -27,13 +27,15 @@ type ServerConfig = iovpn.ServerConfig
 // name.
 type Server struct{ *iovpn.Server }
 
-// Server implements client.AbandonableServer and client.DualStackServer, both
+// Server implements client.AbandonableServer, client.DualStackServer and
+// client.SessionReporter, all
 // discovered by type assertion at their one call site, so a method lost in the
 // embedding would compile fine and silently stop being found. Asserted here on
 // the type the registry hands out, which is the one that matters.
 var (
 	_ client.AbandonableServer = (*Server)(nil)
 	_ client.DualStackServer   = (*Server)(nil)
+	_ client.SessionReporter   = (*Server)(nil)
 )
 
 // NewServer builds a server from cfg: it parses the certificates and pool and

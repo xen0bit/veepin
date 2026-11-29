@@ -117,6 +117,11 @@ type Server struct {
 	mu      sync.Mutex
 	clients map[uint32]*sstpClient // keyed by assigned inner IP
 
+	// SessionHub makes the server a client.SessionReporter: a session is one
+	// user, proved by MS-CHAPv2 and bound to this TLS session, holding one
+	// address from the moment the data path opens until the connection ends.
+	client.SessionHub
+
 	closeOnce sync.Once
 	closed    chan struct{}
 }
@@ -317,6 +322,11 @@ func (s *Server) handleConn(conn *tls.Conn) {
 	}, cl, cl)
 	defer s.unregister(cl)
 	defer cl.stopBindingTimer()
+	defer func() {
+		if id := cl.session.Load(); id != 0 {
+			s.CloseSession(id, "disconnected", time.Time{})
+		}
+	}()
 
 	cl.ppp.Start()
 	_ = conn.SetDeadline(time.Time{})
@@ -348,6 +358,7 @@ func (s *Server) unregister(cl *sstpClient) {
 // Close stops the server: the listener, the TUN, and every client connection.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
+		s.CloseAllSessions("shutdown") // before the connections close, which would say "disconnected"
 		close(s.closed)
 		if s.listener != nil {
 			s.listener.Close()
@@ -382,6 +393,9 @@ func (s *Server) Abandon() { s.tun.Close() }
 // which reads as the leak coming back.
 var _ client.AbandonableServer = (*Server)(nil)
 
+// Server implements client.SessionReporter, found the same way.
+var _ client.SessionReporter = (*Server)(nil)
+
 // sstpClient is one accepted client: its TLS connection, PPP server session, and
 // assignment. It implements ppp.Transport (framing PPP into SSTP data packets)
 // and ppp.ServerHandler (the auth/network lifecycle).
@@ -397,6 +411,7 @@ type sstpClient struct {
 	writeMu sync.Mutex
 
 	// Set on authentication, read when the crypto binding arrives.
+	username   string
 	password   string
 	ntResponse [mschap.NTResponseLen]byte
 	authed     bool
@@ -411,6 +426,8 @@ type sstpClient struct {
 	bound     atomic.Bool
 	up        atomic.Bool
 	upOnce    sync.Once
+	// session is the user's SessionHub ID once the data path is open.
+	session atomic.Uint64
 
 	bindingMu    sync.Mutex
 	bindingTimer *time.Timer
@@ -446,7 +463,8 @@ func (c *sstpClient) write(pkt []byte) error {
 }
 
 // Authenticated records the credentials the crypto binding needs.
-func (c *sstpClient) Authenticated(_, password string, ntResponse [mschap.NTResponseLen]byte) {
+func (c *sstpClient) Authenticated(username, password string, ntResponse [mschap.NTResponseLen]byte) {
+	c.username = username
 	c.password = password
 	c.ntResponse = ntResponse
 	c.authed = true
@@ -486,6 +504,11 @@ func (c *sstpClient) maybeUp() {
 	c.upOnce.Do(func() {
 		c.up.Store(true)
 		c.srv.register(c)
+		// The session opens with the data path: MS-CHAPv2 proved the password,
+		// and the binding tied that proof to this TLS session.
+		c.session.Store(c.srv.OpenSession(client.SessionEvent{
+			User: c.username, Auth: "password", Addrs: client.HostPrefixes(c.assignedIP), Outer: client.OuterOf(c.conn.RemoteAddr()),
+		}))
 		c.srv.logger.Printf("sstp: client %s up, assigned %s", c.conn.RemoteAddr(), c.assignedIP)
 	})
 }
