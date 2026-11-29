@@ -48,8 +48,13 @@ veepin connect softether \
     -retry-max 30 &
 VEEPIN_PID=$!
 
-for _ in $(seq 1 50); do
+# veepin opens tap0 only once it has connected, and it may take several of its
+# -retry-max attempts to get there (the server still starting, a shaped link),
+# so wait as long as it keeps trying rather than a fixed 10s, and no longer
+# than it lives.
+for _ in $(seq 1 300); do
     if ip link show tap0 >/dev/null 2>&1; then break; fi
+    kill -0 $VEEPIN_PID 2>/dev/null || break
     sleep 0.2
 done
 if ! ip link show tap0 >/dev/null 2>&1; then
