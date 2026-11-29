@@ -14,10 +14,17 @@ USER="${SSTP_USER:-sstpuser}"
 PASS="${SSTP_PASS:-sstppass}"
 HUB="${HUB:-DEFAULT}"
 
+# vpncmd has no timeout of its own, and against a server that isn't ready it
+# can block forever. Compose then waits on this sidecar until the cell's
+# compose-up timer kills everything: that was the sstp and softether shards'
+# "compose up was killed after 8m0s". So every call is bounded, and
+# provisioning is retried until the account is really there.
+vc() { timeout 20 vpncmd "$SERVER" /SERVER /PASSWORD:"$SPW" "$@"; }
+
 # Wait for the management port to answer.
 i=1
 while [ "$i" -le 40 ]; do
-    if vpncmd "$SERVER" /SERVER /PASSWORD:"$SPW" /CMD ServerInfoGet >/dev/null 2>&1; then
+    if vc /CMD ServerInfoGet >/dev/null 2>&1; then
         break
     fi
     echo "sstp-init: waiting for VPN server ($i)..."
@@ -25,17 +32,25 @@ while [ "$i" -le 40 ]; do
     sleep 2
 done
 
-# Enable the SSTP clone server.
-vpncmd "$SERVER" /SERVER /PASSWORD:"$SPW" /CMD SstpEnable yes
+provisioned() {
+    printf 'Hub %s\nUserGet %s\nexit\n' "$HUB" "$USER" | vc | grep -q "^User Name.*$USER"
+}
 
-# Create the user, set its password, and turn on SecureNAT. Interactive mode
-# (piped) is used because the /HUB admin form of vpncmd hangs in this image.
-vpncmd "$SERVER" /SERVER /PASSWORD:"$SPW" <<EOF
-Hub $HUB
-UserCreate $USER /GROUP:none /REALNAME:none /NOTE:none
-UserPasswordSet $USER /PASSWORD:$PASS
-SecureNatEnable
-exit
-EOF
+# Enable SSTP, create the user, set its password, and turn on SecureNAT.
+# Interactive mode (piped) is used because the /HUB admin form of vpncmd hangs
+# in this image. Each step is idempotent, so a timed-out attempt is retried
+# whole until the user exists.
+n=1
+until provisioned; do
+    if [ "$n" -gt 6 ]; then
+        echo "sstp-init: could not provision the server in $((n - 1)) attempts" >&2
+        exit 1
+    fi
+    echo "sstp-init: provisioning (attempt $n)"
+    vc /CMD SstpEnable yes || true
+    printf 'Hub %s\nUserCreate %s /GROUP:none /REALNAME:none /NOTE:none\nUserPasswordSet %s /PASSWORD:%s\nSecureNatEnable\nexit\n' \
+        "$HUB" "$USER" "$USER" "$PASS" | vc || true
+    n=$((n + 1))
+done
 
 echo "sstp-init: provisioning complete (user=$USER, SecureNAT gateway 192.168.30.1)"
