@@ -18,6 +18,11 @@ import (
 type interopCell struct {
 	Tests []string
 	Label string // peer implementation, or the whole cell for an untested one
+	// Quarantined, when set, is the whole cell while its tests skip on purpose
+	// (a peer build known not to work): the tests keep their shard, so they run
+	// again by themselves once the peer changes, but the cell renders this
+	// instead of a mark, and their skips don't stop a run publishing.
+	Quarantined string
 }
 
 // interopRow is one protocol's row: the three directional cells, plus whatever
@@ -337,10 +342,15 @@ var interopMatrix = []interopRow{
 		// one where authentication is mutual -- so each end's ML-DSA-65
 		// signature is verified by the other implementation. openvpn 2.6.14
 		// links OpenSSL 3.5.7.
+		// Both third-party cells skip while the image's OpenVPN can't sign with
+		// an ML-DSA key (openVPNWithoutMLDSASigning in tests/interop). Drop
+		// Quarantined once it can.
 		Client: interopCell{Tests: []string{"TestInteropPQOpenVPNVeepinClientRealServer"},
-			Label: "`openvpn` 2.6.14 (ML-DSA-65 mutual, ML-KEM-only groups)"},
+			Label:       "`openvpn` 2.6.14 (ML-DSA-65 mutual, ML-KEM-only groups)",
+			Quarantined: "— (Debian's `openvpn` 2.6.14-1+deb13u3 can't sign ML-DSA)"},
 		Server: interopCell{Tests: []string{"TestInteropPQOpenVPNRealClientVeepinServer"},
-			Label: "`openvpn` 2.6.14 (ML-DSA-65 mutual, ML-KEM-only groups)"},
+			Label:       "`openvpn` 2.6.14 (ML-DSA-65 mutual, ML-KEM-only groups)",
+			Quarantined: "— (Debian's `openvpn` 2.6.14-1+deb13u3 can't sign ML-DSA)"},
 		Self: interopCell{Tests: []string{"TestInteropPQOpenVPNSelf"}},
 	},
 	{
@@ -467,6 +477,9 @@ func SkippedMatrixTests(jsonOut string) []string {
 	inMatrix := map[string]bool{}
 	for _, row := range interopMatrix {
 		for _, c := range []interopCell{row.Client, row.Server, row.Self} {
+			if c.Quarantined != "" {
+				continue
+			}
 			for _, name := range c.Tests {
 				inMatrix[name] = true
 			}
@@ -513,6 +526,9 @@ func SkippedMatrixTests(jsonOut string) []string {
 // tests) emits its Label verbatim. A tested cell shows ✓ when every backing test
 // passed and ✗ otherwise, followed by the peer label if any.
 func renderCell(c interopCell, results TestResults) string {
+	if c.Quarantined != "" {
+		return c.Quarantined
+	}
 	if len(c.Tests) == 0 {
 		if c.Label == "" {
 			return "—"
