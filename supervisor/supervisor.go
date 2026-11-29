@@ -44,3 +44,9 @@ func ValidName(name string) bool { return isup.ValidName(name) }
 
 // KnownProtocol reports whether a server protocol is registered.
 func KnownProtocol(protocol string) bool { return isup.KnownProtocol(protocol) }
+
+// WriteListenerFile writes a listener's file into dir, atomically.
+func WriteListenerFile(dir string, c ListenerConfig) error { return isup.WriteListenerFile(dir, c) }
+
+// DeleteListenerFile removes a listener's file from dir.
+func DeleteListenerFile(dir, name string) error { return isup.DeleteListenerFile(dir, name) }
