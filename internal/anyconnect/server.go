@@ -270,17 +270,19 @@ func (s *Server) serveConnect(conn net.Conn, br *bufio.Reader, cookie string) (*
 		}
 	}
 
-	if err := writeConnectOK(conn, hdr); err != nil {
-		s.pool.Release(ip)
-		return nil, err
-	}
+	// Ready before the answer: the client may send on its tunnel the moment it
+	// reads CONNECT's 200, and its traffic must find both its route and its
+	// session. The session cookie proved the password: the username is the
+	// identity, for as long as this connection holds the address.
 	s.addClient(c)
-	// The session cookie proved the password: the username is the identity,
-	// for as long as this connection holds the address.
 	if s.cfg.Sessions != nil {
 		c.session = s.cfg.Sessions.OpenSession(client.SessionEvent{
 			User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(conn.RemoteAddr()),
 		})
+	}
+	if err := writeConnectOK(conn, hdr); err != nil {
+		s.removeClient(c) // the route, any DTLS offer, the address and the session
+		return nil, err
 	}
 	return c, nil
 }
