@@ -92,6 +92,15 @@ type ServerConfig struct {
 	// idle or not, and applies only where IPTFS is also set.
 	IPTFSRate int
 
+	// DPDDelay and DPDTimeout set the server's checks on silent clients: after
+	// DPDDelay with nothing authenticated from a client, the server asks it
+	// whether it is alive, and after DPDTimeout more of silence it ends the
+	// client's IKE SA, returns its address to the pool and closes its session
+	// as "unreachable". Zero means the defaults (30 s and 150 s); a negative
+	// DPDDelay turns the checks off.
+	DPDDelay   time.Duration
+	DPDTimeout time.Duration
+
 	// Logger receives progress logs; nil discards them.
 	Logger *slog.Logger
 
@@ -227,6 +236,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		RequirePostQuantumAuth: cfg.PostQuantumOnly,
 		IPTFSRate:              cfg.IPTFSRate,
 		TCP:                    cfg.TCP,
+		DPDDelay:               cfg.DPDDelay,
+		DPDTimeout:             cfg.DPDTimeout,
 		Logger:                 logger,
 		AssignAddr: func(want ike.AddressRequest) (ike.Assignment, error) {
 			var a ike.Assignment
@@ -411,6 +422,11 @@ const (
 	// OptServerTCP additionally accepts RFC 8229/9329 TCP encapsulation on TCP
 	// 4500. Additive, not a mode: UDP keeps working.
 	OptServerTCP = "tcp"
+	// OptServerDPDDelay and OptServerDPDTimeout, in seconds, set when the
+	// server checks on a silent client and when it gives up on one (RFC 7296
+	// section 2.4). A delay of 0 turns the checks off.
+	OptServerDPDDelay   = "dpd-delay"
+	OptServerDPDTimeout = "dpd-timeout"
 )
 
 func init() {
@@ -432,6 +448,8 @@ func init() {
 		{Key: OptServerIPTFS, Kind: client.OptBool, Help: "permit AGGFRAG / IP-TFS (RFC 9347) for clients that request it"},
 		{Key: OptServerIPTFSRate, Kind: client.OptInt, Default: "0", Help: "constant-rate IP-TFS transmission in bytes/sec on AGGFRAG SAs; 0 = aggregation only. Costs this bandwidth continuously, idle or not"},
 		{Key: OptServerTCP, Kind: client.OptBool, Help: "also accept TCP-encapsulated IKE and ESP (RFC 8229/9329) on TCP 4500, for clients whose network blocks UDP"},
+		{Key: OptServerDPDDelay, Kind: client.OptInt, Default: "30", Help: "seconds a client may be silent before the server checks it is alive; 0 = never check"},
+		{Key: OptServerDPDTimeout, Kind: client.OptInt, Default: "150", Help: "seconds a checked client may stay silent before its IKE SA, address and session end"},
 	})
 }
 
@@ -483,6 +501,23 @@ func parseServerOptions(opts map[string]string) (client.Server, error) {
 			return nil, fmt.Errorf("ikev2: invalid %s %q", OptServerShape, v)
 		}
 		cfg.Shape = n
+	}
+	if v := opts[OptServerDPDDelay]; v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("ikev2: invalid %s %q", OptServerDPDDelay, v)
+		}
+		cfg.DPDDelay = time.Duration(n) * time.Second
+		if n == 0 {
+			cfg.DPDDelay = -1 // off; the zero Duration means the default
+		}
+	}
+	if v := opts[OptServerDPDTimeout]; v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("ikev2: invalid %s %q", OptServerDPDTimeout, v)
+		}
+		cfg.DPDTimeout = time.Duration(n) * time.Second
 	}
 	return NewServer(cfg)
 }

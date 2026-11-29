@@ -194,6 +194,8 @@ type IKESA struct {
 
 	CreatedAt time.Time
 	lastSeen  time.Time
+	// dpd is the server's outstanding liveness check, or nil.
+	dpd *dpdProbe
 }
 
 func newIKESA() *IKESA {
