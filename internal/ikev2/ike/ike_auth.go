@@ -427,16 +427,21 @@ func (s *Server) finishIKEAuth(sa *IKESA, hdr payload.Header, inners []payload.R
 		respChild.PeerAddr = remote
 	}
 
+	// Install the Child SA before answering (RFC 7296 section 2.8): the peer may
+	// send ESP on it the moment it reads the response, and a packet that beat
+	// the install was dropped.
+	if respChild != nil {
+		sa.Children[respChild.InboundSPI] = respChild
+		if s.cfg.DataPath != nil {
+			s.cfg.DataPath.AddChild(sa, respChild)
+		}
+	}
 	s.respondEncrypted(sa, payload.IKE_AUTH, hdr.MessageID, b.FirstType(), b.Bytes(), remote)
 	s.log.Printf("ikev2: established IKE SA with %s (id=%v, client ip=%v)", remote, sa.PeerID.Type, sa.ClientIP)
 
 	if respChild != nil {
-		sa.Children[respChild.InboundSPI] = respChild
 		s.log.Printf("ikev2: Child SA up (in=%#x out=%#x udpencap=%v)",
 			respChild.InboundSPI, respChild.OutboundSPI, respChild.UDPEncap)
-		if s.cfg.DataPath != nil {
-			s.cfg.DataPath.AddChild(sa, respChild)
-		}
 		if s.cfg.OnChildSA != nil {
 			s.cfg.OnChildSA(sa, respChild)
 		}

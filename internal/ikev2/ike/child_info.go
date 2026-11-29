@@ -203,13 +203,14 @@ func (s *Server) handleCreateChildSA(sa *IKESA, hdr payload.Header, inners []pay
 	child.ClientIP6 = sa.ClientIP6
 	child.PeerAddr = remote
 
-	s.respondEncrypted(sa, payload.CREATE_CHILD_SA, hdr.MessageID, b.FirstType(), b.Bytes(), remote)
-
+	// Install the Child SA before answering (RFC 7296 section 2.8): the peer may
+	// send ESP on it the moment it reads the response.
 	sa.Children[child.InboundSPI] = child
-	s.log.Printf("ikev2: CREATE_CHILD_SA up with %s (in=%#x out=%#x)", remote, child.InboundSPI, child.OutboundSPI)
 	if s.cfg.DataPath != nil {
 		s.cfg.DataPath.AddChild(sa, child)
 	}
+	s.respondEncrypted(sa, payload.CREATE_CHILD_SA, hdr.MessageID, b.FirstType(), b.Bytes(), remote)
+	s.log.Printf("ikev2: CREATE_CHILD_SA up with %s (in=%#x out=%#x)", remote, child.InboundSPI, child.OutboundSPI)
 	if s.cfg.OnChildSA != nil {
 		s.cfg.OnChildSA(sa, child)
 	}
