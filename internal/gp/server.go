@@ -437,15 +437,13 @@ func (s *Server) serveTunnel(conn net.Conn, reader io.Reader, query string) {
 		_ = conn.Close()
 		return
 	}
-	if _, err := conn.Write([]byte(TunnelStart)); err != nil {
-		_ = conn.Close()
-		return
-	}
 	s.runSSLLink(conn, reader, sess, cookie)
 }
 
 // runSSLLink serves one SSL tunnel until it ends, releasing the session on the
-// way out.
+// way out. It claims the session before it answers: a client told its tunnel
+// started may open another at once, and if that one claimed the session first,
+// this one would replace it and outlive it.
 func (s *Server) runSSLLink(conn net.Conn, reader io.Reader, sess *session, cookie string) {
 	link := newLink(conn, reader, s.tun, s.log)
 	link.ownsTUN = false
@@ -470,12 +468,22 @@ func (s *Server) runSSLLink(conn net.Conn, reader io.Reader, sess *session, cook
 	// and received as it, so the next user handed that address shared it.
 	prev, _ := sess.link.(*tunnelLink)
 	sess.link = link
-	s.links[na] = link
 	s.mu.Unlock()
 	if prev != nil {
 		s.log.Printf("gp: a second tunnel for %s replaces the first", sess.addr)
 		_ = prev.Close()
 	}
+	// Packets are routed here only once the client has its answer, so none
+	// reaches it ahead of the marker. A failed write ends the link below, the
+	// same way as any other end.
+	if _, err := conn.Write([]byte(TunnelStart)); err != nil {
+		_ = conn.Close()
+	}
+	s.mu.Lock()
+	if sess.link == clientLink(link) {
+		s.links[na] = link
+	}
+	s.mu.Unlock()
 	s.log.Printf("gp: tunnel up for %s over TLS", sess.addr)
 
 	go link.readLoop()
