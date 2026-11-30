@@ -2,7 +2,6 @@ package wireguard
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -313,9 +312,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			return nil, fmt.Errorf("wireguard: %s: %w", OptServerAddress6, err)
 		}
 	}
-	if len(cfg.Peers) == 0 {
-		return nil, errors.New("wireguard: a server needs at least one peer")
-	}
+	// No peers is a server that accepts nobody yet, not a mistake: a managed
+	// listener (netgraph's edge) starts before its first peer is made, and
+	// gets each with its next configuration.
 	peers, err := resolvePeers(cfg.Peers)
 	if err != nil {
 		return nil, fmt.Errorf("wireguard: %w", err)

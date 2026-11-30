@@ -127,9 +127,6 @@ type Server struct {
 // NewServer builds a server from cfg and opens the TUN device. It does not bind
 // the socket until ListenAndServe. Opening a TUN device requires CAP_NET_ADMIN.
 func NewServer(cfg ServerConfig) (*Server, error) {
-	if len(cfg.Peers) == 0 {
-		return nil, errors.New("wireguard: a server needs at least one peer")
-	}
 	peers := make(map[[keySize]byte]*serverPeer, len(cfg.Peers))
 	for i, p := range cfg.Peers {
 		if _, dup := peers[p.PublicKey]; dup {
