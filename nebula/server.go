@@ -17,10 +17,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/xen0bit/veepin/client"
+	"github.com/xen0bit/veepin/dataplane"
 )
 
 func init() {
@@ -35,8 +38,12 @@ func init() {
 		{Key: OptMTU, Kind: client.OptInt, Default: "1300", Help: "inner MTU (default 1300)"},
 		{Key: OptShape, Kind: client.OptInt, Default: "0", Help: "per-flow shaping budget in bytes for traffic this host sends; pads inside the AEAD (0 = off)"},
 		client.TUNOpt(OptTUN),
+		{Key: OptBlocklist, Kind: client.OptCommaList, Help: "certificate fingerprints (hex SHA-256) to refuse, whatever signed them: revoked hosts"},
 	})
 }
+
+// OptBlocklist names revoked host certificates, by fingerprint.
+const OptBlocklist = "blocklist"
 
 // ServerConfig configures a lighthouse.
 type ServerConfig struct {
@@ -45,8 +52,18 @@ type ServerConfig struct {
 
 // Server is a running lighthouse.
 type Server struct {
+	// SessionHub makes the lighthouse a client.SessionReporter: each host
+	// with a tunnel to it, by the name its certificate proved.
+	client.SessionHub
+
 	cfg  ServerConfig
 	sess *Session
+
+	// tun, addr and bits are the lighthouse's interface and overlay address,
+	// opened and read in NewServer, so they're known before it serves.
+	tun  *dataplane.TUN
+	addr netip.Addr
+	bits int
 
 	mu      sync.Mutex
 	started bool
@@ -62,7 +79,20 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	// A lighthouse that does not answer queries is just a host, and would
 	// silently fail to do the one job it was started for.
 	cfg.AmLighthouse = true
-	return &Server{cfg: cfg, done: make(chan struct{})}, nil
+	identity, _, err := loadIdentity(cfg.Config)
+	if err != nil {
+		return nil, err
+	}
+	addr, ok := identity.Cert.Address()
+	if !ok {
+		return nil, errors.New("nebula: certificate carries no overlay address")
+	}
+	tun, err := dataplane.OpenTUN(cfg.TUNName)
+	if err != nil {
+		return nil, fmt.Errorf("nebula: opening TUN: %w", err)
+	}
+	cfg.tun = tun
+	return &Server{cfg: cfg, tun: tun, addr: addr, bits: identity.Cert.Networks[0].Bits(), done: make(chan struct{})}, nil
 }
 
 // ListenAndServe runs the lighthouse until it is closed.
@@ -79,7 +109,9 @@ func (s *Server) ListenAndServe() error {
 	s.started = true
 	s.mu.Unlock()
 
-	sess, _, err := Dial(context.Background(), s.cfg.Config)
+	cfg := s.cfg.Config
+	cfg.Sessions = &s.SessionHub
+	sess, _, err := Dial(context.Background(), cfg)
 	if err != nil {
 		return err
 	}
@@ -106,7 +138,13 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	close(s.done)
+	idle := s.sess == nil
 	s.mu.Unlock()
+	s.CloseAllSessions("shutdown")
+	if idle {
+		// Never served, or failed to: no session took the TUN over.
+		_ = s.tun.Close()
+	}
 	return nil
 }
 
@@ -119,14 +157,7 @@ func (s *Server) Close() error {
 // this mutex across a blocking call. Close latches a flag and closes a channel
 // under it, and the teardown that can block -- sess.Close in ListenAndServe --
 // runs holding nothing.
-func (s *Server) Abandon() {
-	s.mu.Lock()
-	sess := s.sess
-	s.mu.Unlock()
-	if sess != nil && sess.tun != nil {
-		sess.tun.Close()
-	}
-}
+func (s *Server) Abandon() { s.tun.Close() }
 
 // Server implements client.AbandonableServer, so the supervisor can take its
 // descriptors back when Close overruns. Asserted here because the interface is
@@ -136,50 +167,19 @@ func (s *Server) Abandon() {
 var _ client.AbandonableServer = (*Server)(nil)
 
 // TUNName is the interface the lighthouse is bound to.
-func (s *Server) TUNName() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sess == nil {
-		return ""
-	}
-	return s.sess.tun.Name()
-}
+func (s *Server) TUNName() string { return s.tun.Name() }
 
 // Gateway is the lighthouse's own overlay address.
 //
 // A mesh has no gateway: peers reach each other directly, and nothing routes
 // through the lighthouse. This reports its own address so callers that anchor
 // an interface on it get something coherent.
-func (s *Server) Gateway() net.IP {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sess == nil {
-		return nil
-	}
-	return net.IP(s.sess.Addr().AsSlice())
-}
+func (s *Server) Gateway() net.IP { return net.IP(s.addr.AsSlice()) }
 
 // Network is the overlay subnet, taken from the lighthouse's certificate rather
 // than from configuration -- in nebula the CA decides it.
 func (s *Server) Network() *net.IPNet {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sess == nil {
-		return nil
-	}
-	addr := s.sess.Addr()
-	return &net.IPNet{
-		IP:   net.IP(addr.AsSlice()).Mask(net.CIDRMask(s.prefixBits(), 32)),
-		Mask: net.CIDRMask(s.prefixBits(), 32),
-	}
-}
-
-// prefixBits is the overlay prefix length from the certificate.
-func (s *Server) prefixBits() int {
-	if s.sess == nil {
-		return 32
-	}
-	return s.sess.host.OverlayBits()
+	return &net.IPNet{IP: net.IP(s.addr.AsSlice()).Mask(net.CIDRMask(s.bits, 32)), Mask: net.CIDRMask(s.bits, 32)}
 }
 
 // parseServerOptions turns registry options into a Server.
@@ -196,6 +196,11 @@ func parseServerOptions(opts map[string]string) (client.Server, error) {
 		cfg.Listen = ":" + strconv.Itoa(defaultPort)
 	}
 
+	for fp := range strings.SplitSeq(opts[OptBlocklist], ",") {
+		if fp = strings.TrimSpace(fp); fp != "" {
+			cfg.Blocklist = append(cfg.Blocklist, fp)
+		}
+	}
 	srv, err := NewServer(ServerConfig{Config: cfg})
 	if err != nil {
 		return nil, fmt.Errorf("nebula: %w", err)

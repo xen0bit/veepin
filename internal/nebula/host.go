@@ -134,6 +134,23 @@ type Config struct {
 	// Gate bounds how much unauthenticated work this host accepts. Nil installs
 	// one with the package defaults.
 	Gate *dataplane.Gate
+
+	// UnsafeRoutes send traffic for prefixes outside the overlay to the host
+	// that routes for them (Nebula's unsafe_routes): a lighthouse whose
+	// certificate names those networks, in front of a network the overlay
+	// reaches. The receiving side checks that certificate.
+	UnsafeRoutes []UnsafeRoute
+
+	// Blocklist are certificate fingerprints (hex SHA-256, as Fingerprint
+	// gives) this host refuses, whatever signed them: revoked hosts.
+	Blocklist map[string]bool
+
+	// OpenSession and CloseSession report each peer with a tunnel to this
+	// host, as a lighthouse serving a VPN does: open once a handshake proved
+	// the peer's certificate, with how to end it from outside, and close, with
+	// open's ID, when its tunnel goes. Nil reports nothing.
+	OpenSession  func(user string, addrs []netip.Prefix, outer netip.AddrPort, end func()) uint64
+	CloseSession func(id uint64, reason string, at time.Time)
 }
 
 func (c *Config) cipher() noiseCipher {
@@ -148,6 +165,25 @@ func (c *Config) logger() Logger {
 		return nopLogger{}
 	}
 	return c.Logger
+}
+
+// UnsafeRoute is one prefix routed through an overlay host.
+type UnsafeRoute struct {
+	Prefix netip.Prefix
+	Via    netip.Addr
+}
+
+// unsafeVia is the overlay host that routes dst, for an address outside the
+// overlay, by the most specific route.
+func (h *Host) unsafeVia(dst netip.Addr) (netip.Addr, bool) {
+	best := -1
+	var via netip.Addr
+	for _, r := range h.cfg.UnsafeRoutes {
+		if r.Prefix.Contains(dst) && r.Prefix.Bits() > best {
+			best, via = r.Prefix.Bits(), r.Via
+		}
+	}
+	return via, best >= 0
 }
 
 // peer is everything known about one other host.
@@ -170,6 +206,11 @@ type peer struct {
 	pendingMsg  []byte
 	pendingAt   time.Time
 	lastAttempt time.Time
+
+	// session is the reported session of this peer's tunnel (Config.
+	// OpenSession), 0 with none, and sessionName the certificate it is for.
+	session     uint64
+	sessionName string
 }
 
 // Host is a running nebula node.
@@ -235,6 +276,7 @@ func NewHost(cfg *Config, conn packetConn, tun io.ReadWriteCloser) (*Host, error
 			cipher:   cfg.cipher(),
 			identity: cfg.Identity,
 			pool:     cfg.CAs,
+			blocked:  cfg.Blocklist,
 		},
 		conn:        conn,
 		tun:         tun,
@@ -369,7 +411,7 @@ func (h *Host) expireTunnels() {
 	h.mu.Unlock()
 
 	for _, t := range dead {
-		h.releaseTunnel(t)
+		h.releaseTunnel(t, "expired")
 		h.log.Warnf("nebula: tunnel with %v idle for %v; dropped", t.PeerAddr(), tunnelIdleTimeout)
 	}
 }
@@ -377,24 +419,49 @@ func (h *Host) expireTunnels() {
 // dropTunnel removes a tunnel from the index and releases what refers to it.
 // expireTunnels does its own removal because it is already walking the map
 // under the lock; this is for callers that decided a single tunnel is dead.
-func (h *Host) dropTunnel(t *tunnel) {
+// endPeer drops the tunnel to the peer at addr, ending its session from
+// outside. A peer still holding a certificate this host accepts can handshake
+// again.
+func (h *Host) endPeer(addr netip.Addr) {
+	p, ok := h.lookupPeer(addr)
+	if !ok {
+		return
+	}
+	p.mu.Lock()
+	t := p.tun
+	p.mu.Unlock()
+	if t != nil {
+		h.dropTunnel(t, "disconnected")
+	}
+}
+
+func (h *Host) dropTunnel(t *tunnel, reason string) {
 	h.mu.Lock()
 	if cur, ok := h.byIndex[t.localIndex]; ok && cur == t {
 		delete(h.byIndex, t.localIndex)
 	}
 	h.mu.Unlock()
-	h.releaseTunnel(t)
+	h.releaseTunnel(t, reason)
 }
 
 // releaseTunnel drops the peer's reference to a tunnel already removed from the
 // index, and forgets any relay that ran over it.
-func (h *Host) releaseTunnel(t *tunnel) {
+func (h *Host) releaseTunnel(t *tunnel, reason string) {
 	if p, ok := h.lookupPeer(t.PeerAddr()); ok {
 		p.mu.Lock()
+		var id uint64
 		if p.tun == t {
 			p.tun = nil
+			id, p.session = p.session, 0
 		}
 		p.mu.Unlock()
+		if id != 0 && h.cfg.CloseSession != nil {
+			at := t.LastSeen()
+			if reason == "disconnected" {
+				at = time.Time{}
+			}
+			h.cfg.CloseSession(id, reason, at)
+		}
 	}
 	// Any relay this host was part of goes with it. A relay entry outlives
 	// the tunnel that authenticates its hop, so keeping one means offering
@@ -503,6 +570,11 @@ func (h *Host) sendPacket(pkt []byte) error {
 		return errNotIPv4
 	}
 
+	if !h.inOverlay(dst) {
+		if via, ok := h.unsafeVia(dst); ok {
+			dst = via
+		}
+	}
 	p, ok := h.lookupPeer(dst)
 	if !ok {
 		// Nothing is known about this address yet. In a mesh that is the normal
@@ -924,7 +996,22 @@ func (h *Host) install(t *tunnel, from netip.AddrPort) {
 	if !viaRelay && keep == t {
 		p.underlay = append([]netip.AddrPort{from}, filterOut(p.underlay, from)...)
 	}
+	var reopen uint64
+	open := keep == t && h.cfg.OpenSession != nil && (p.session == 0 || p.sessionName != t.peerCert.Name)
+	if open {
+		reopen, p.session, p.sessionName = p.session, 0, t.peerCert.Name
+	}
 	p.mu.Unlock()
+	if reopen != 0 && h.cfg.CloseSession != nil {
+		h.cfg.CloseSession(reopen, "disconnected", time.Time{})
+	}
+	if open {
+		addr := t.PeerAddr()
+		id := h.cfg.OpenSession(t.peerCert.Name, []netip.Prefix{netip.PrefixFrom(addr, addr.BitLen())}, from, func() { h.endPeer(addr) })
+		p.mu.Lock()
+		p.session = id
+		p.mu.Unlock()
+	}
 
 	loser := t
 	if keep == t {
@@ -1153,7 +1240,7 @@ func (h *Host) probeQuietTunnels() {
 	for _, t := range dead {
 		h.log.Warnf("nebula: %v did not answer a reachability probe in %v; tunnel dropped",
 			t.PeerAddr(), tunnelProbeGrace)
-		h.dropTunnel(t)
+		h.dropTunnel(t, "unreachable")
 	}
 }
 
@@ -1175,13 +1262,7 @@ func (h *Host) handleClose(pkt []byte, hdr header) {
 	delete(h.byIndex, t.localIndex)
 	h.mu.Unlock()
 
-	if p, ok := h.lookupPeer(t.PeerAddr()); ok {
-		p.mu.Lock()
-		if p.tun == t {
-			p.tun = nil
-		}
-		p.mu.Unlock()
-	}
+	h.releaseTunnel(t, "disconnected")
 	h.log.Printf("nebula: tunnel with %v closed by peer", t.PeerAddr())
 }
 
