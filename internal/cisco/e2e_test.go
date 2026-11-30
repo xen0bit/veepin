@@ -64,7 +64,7 @@ type harness struct {
 	nc        NetConfig
 }
 
-func newHarness(t *testing.T, shape int) *harness {
+func newHarness(t *testing.T, shape int, tweak ...func(*ServerConfig)) *harness {
 	t.Helper()
 	pool, gateway, err := dataplane.NewAddrPool("10.60.0.0/24")
 	if err != nil {
@@ -85,7 +85,7 @@ func newHarness(t *testing.T, shape int) *harness {
 	}
 	serverTUN := newFakeTUN()
 	_, splitNet, _ := net.ParseCIDR("10.60.0.0/24")
-	server, err := NewServer(ikeConn, nattConn, serverTUN, ServerConfig{
+	cfg := ServerConfig{
 		Groups:       map[string][]byte{"engineering": []byte("group-secret")},
 		Users:        map[string]string{"alice": "password"},
 		PublicIP:     loopback,
@@ -97,7 +97,11 @@ func newHarness(t *testing.T, shape int) *harness {
 		SplitInclude: []*net.IPNet{splitNet},
 		Shape:        shape,
 		MTU:          1400,
-	})
+	}
+	for _, f := range tweak {
+		f(&cfg)
+	}
+	server, err := NewServer(ikeConn, nattConn, serverTUN, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

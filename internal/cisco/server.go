@@ -21,6 +21,8 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/xen0bit/veepin/dataplane"
 	"github.com/xen0bit/veepin/internal/ikev1"
@@ -55,6 +57,18 @@ type ServerConfig struct {
 	// MTU is the largest inner packet the tunnel carries.
 	MTU    int
 	Logger *vlog.Logger
+
+	// DPDDelay is how long an established client may be silent before the
+	// gateway asks if it is there (R-U-THERE), and DPDTimeout how long before
+	// it is taken to be gone and its session ends. Zero means 30 s and 150 s,
+	// as the IKEv2 gateway's defaults.
+	DPDDelay, DPDTimeout time.Duration
+
+	// OpenSession and CloseSession report a session: open once XAuth proved
+	// the user and phase 2 gave them their address, and close, with open's
+	// ID, when it ends. Either may be nil.
+	OpenSession  func(user string, ip net.IP, outer *net.UDPAddr) uint64
+	CloseSession func(id uint64, reason string, at time.Time)
 }
 
 // Server is a running gateway.
@@ -119,6 +133,7 @@ func (s *Server) sendESP(pkt []byte, to *net.UDPAddr) {
 func (s *Server) Serve() error {
 	go s.pump.Run()
 	go s.recvIKE()
+	go s.liveness()
 	s.recvNATT()
 	return nil
 }
@@ -209,7 +224,58 @@ func (s *Server) dispatchIKE(msg []byte, addr *net.UDPAddr, natt bool) {
 	// on authenticated ESP; this is IKE's, which carries DPD.
 	if p.ike.HandleInbound(msg) {
 		p.noteIKEAddr(addr, natt)
+		p.lastIKE.Store(time.Now().Unix())
+		if p.ike.Deleted() {
+			p.srv.endPeer(p, "disconnected", time.Time{}, errors.New("cisco: the client deleted the IKE SA"))
+		}
 	}
+}
+
+// liveness ends the sessions of clients that went quiet: one silent past
+// DPDDelay is asked if it is there, and one silent past DPDTimeout is gone,
+// as of its last authenticated packet. Without it a client that vanished
+// held its address, and its session, until the gateway stopped.
+func (s *Server) liveness() {
+	delay, timeout := s.cfg.DPDDelay, s.cfg.DPDTimeout
+	if delay <= 0 {
+		delay = 30 * time.Second
+	}
+	if timeout <= 0 {
+		timeout = 150 * time.Second
+	}
+	tick := time.NewTicker(min(delay, timeout) / 3)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case now := <-tick.C:
+			s.mu.Lock()
+			peers := make([]*serverPeer, 0, len(s.byCookie))
+			for _, p := range s.byCookie {
+				peers = append(peers, p)
+			}
+			s.mu.Unlock()
+			for _, p := range peers {
+				last, ok := p.lastHeard()
+				if !ok {
+					continue
+				}
+				switch quiet := now.Sub(last); {
+				case quiet >= timeout:
+					s.endPeer(p, "unreachable", last, fmt.Errorf("cisco: silent for %s", quiet.Round(time.Second)))
+				case quiet >= delay:
+					_, _ = p.ike.Ping() // its answer is an authenticated IKE message
+				}
+			}
+		}
+	}
+}
+
+// endPeer ends an established peer's session for reason, then removes it.
+func (s *Server) endPeer(p *serverPeer, reason string, at time.Time, err error) {
+	p.endReason.CompareAndSwap(nil, &peerEnd{reason, at})
+	s.removePeer(p, err)
 }
 
 // peerFor returns the peer owning an initiator cookie, creating an IKE responder
@@ -307,6 +373,13 @@ func (s *Server) removePeer(p *serverPeer, err error) {
 	if t != nil {
 		s.pump.RemoveTunnel(t)
 	}
+	if id := p.sessionID.Load(); id != 0 && s.cfg.CloseSession != nil {
+		end := p.endReason.Load()
+		if end == nil {
+			end = &peerEnd{reason: "disconnected"}
+		}
+		s.cfg.CloseSession(id, end.reason, end.at)
+	}
 	if ip != nil {
 		s.cfg.Pool.Release(ip)
 	}
@@ -324,6 +397,37 @@ type serverPeer struct {
 	nattAddr *net.UDPAddr // where floated IKE and ESP go
 	tunnel   *Tunnel
 	innerIP  net.IP
+
+	// established is when phase 2 completed, lastIKE the Unix second of the
+	// last IKE message that verified under the SA: with the tunnel's last
+	// authenticated ESP, what liveness goes by.
+	establishedAt atomic.Int64
+	lastIKE       atomic.Int64
+	sessionID     atomic.Uint64
+	endReason     atomic.Pointer[peerEnd]
+}
+
+// peerEnd is why a peer's session ended, and as of when (zero: now).
+type peerEnd struct {
+	reason string
+	at     time.Time
+}
+
+// lastHeard is when an established peer last sent something that
+// authenticated; ok is false before it is established.
+func (p *serverPeer) lastHeard() (time.Time, bool) {
+	last := p.establishedAt.Load()
+	if last == 0 {
+		return time.Time{}, false
+	}
+	last = max(last, p.lastIKE.Load())
+	p.mu.Lock()
+	t := p.tunnel
+	p.mu.Unlock()
+	if t != nil {
+		last = max(last, t.lastRecv.Load())
+	}
+	return time.Unix(last, 0), true
 }
 
 // noteIKEAddr records where a peer's IKE now comes from. After the float that is
@@ -406,6 +510,11 @@ func (p *serverPeer) Established(r ikev1.Result) {
 	p.tunnel = t
 	p.mu.Unlock()
 	p.srv.pump.AddTunnel(t)
+	p.establishedAt.Store(time.Now().Unix())
+	if p.srv.cfg.OpenSession != nil {
+		// XAuth proved the user, and phase 2 tied the tunnel to that proof.
+		p.sessionID.Store(p.srv.cfg.OpenSession(r.User, ip, p.addr))
+	}
 	p.srv.logger.Printf("cisco: SA established with %s for user %q, assigned %s (spi in=%#x out=%#x)",
 		p.addr, r.User, ip, r.InSPI, r.OutSPI)
 }

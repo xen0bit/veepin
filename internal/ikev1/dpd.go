@@ -127,9 +127,13 @@ func (s *Session) handleDPD(h header, first uint8, rest []byte) error {
 	if !constEq(want, hp.body) {
 		return errors.New("informational HASH verification failed")
 	}
+	if dp, ok := findPayload(payloads, payloadDelete); ok && deletesISAKMP(dp.body, s.initCookie, s.respCookie) {
+		s.deleted = true
+		return nil
+	}
 	np, ok := findPayload(payloads, payloadNotify)
 	if !ok {
-		return nil // a delete or some other notification-free message; nothing to do
+		return nil // some other notification-free message; nothing to do
 	}
 	msgType, seq, ok := parseDPDNotify(np.body)
 	if !ok {
@@ -150,4 +154,54 @@ func (s *Session) handleDPD(h header, first uint8, rest []byte) error {
 		}
 	}
 	return nil
+}
+
+// deletesISAKMP reports whether a Delete payload body (RFC 2408 3.15) deletes
+// this ISAKMP SA: protocol ISAKMP, naming its cookie pair.
+func deletesISAKMP(body []byte, initCookie, respCookie [8]byte) bool {
+	if len(body) < 8 || body[4] != protoISAKMP || body[5] != dpdSPILen {
+		return false
+	}
+	n := int(binary.BigEndian.Uint16(body[6:8]))
+	spis := body[8:]
+	for i := 0; i < n && len(spis) >= dpdSPILen; i++ {
+		if [8]byte(spis[0:8]) == initCookie && [8]byte(spis[8:16]) == respCookie {
+			return true
+		}
+		spis = spis[dpdSPILen:]
+	}
+	return false
+}
+
+// buildDeleteISAKMP renders the Delete payload body deleting this ISAKMP SA.
+func (s *Session) buildDeleteISAKMP() []byte {
+	body := make([]byte, 8+dpdSPILen)
+	binary.BigEndian.PutUint32(body[0:], doiIPsec)
+	body[4] = protoISAKMP
+	body[5] = dpdSPILen
+	binary.BigEndian.PutUint16(body[6:], 1)
+	copy(body[8:16], s.initCookie[:])
+	copy(body[16:24], s.respCookie[:])
+	return body
+}
+
+// Delete tells the peer this ISAKMP SA is over (RFC 2408 3.15), so it can
+// end the session at once rather than wait out dead-peer detection. Like
+// every Informational exchange it is unreliable: a lost one leaves the peer
+// to notice by DPD.
+func (s *Session) Delete() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != stDone {
+		return errors.New("ikev1: the session is not established")
+	}
+	return s.sendInformational([]payload{{typ: payloadDelete, body: s.buildDeleteISAKMP()}})
+}
+
+// Deleted reports whether the peer deleted this ISAKMP SA, in a message that
+// verified under it.
+func (s *Session) Deleted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deleted
 }

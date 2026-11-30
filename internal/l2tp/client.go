@@ -171,6 +171,13 @@ func (c *Client) Wait() error {
 
 // Close tears the tunnel down.
 func (c *Client) Close() error {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if !closed && c.ike != nil {
+		// Tell the server first, so it ends the session now.
+		_ = c.ike.Delete()
+	}
 	c.fail(nil)
 	return c.closeErr
 }

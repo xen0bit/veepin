@@ -106,6 +106,10 @@ type ServerConfig struct {
 
 // Server is a Cisco IPsec gateway.
 type Server struct {
+	// SessionHub makes the server a client.SessionReporter: a session opens
+	// once XAuth proved the user and phase 2 gave them their address.
+	client.SessionHub
+
 	cfg     ServerConfig
 	pool    *dataplane.AddrPool
 	gateway net.IP
@@ -194,6 +198,10 @@ func (s *Server) ListenAndServe() error {
 		Shape:        s.cfg.Shape,
 		MTU:          client.DefaultTunnelMTU,
 		Logger:       vlog.From(s.cfg.Logger),
+		OpenSession: func(user string, ip net.IP, outer *net.UDPAddr) uint64 {
+			return s.OpenSession(client.SessionEvent{User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(outer)})
+		},
+		CloseSession: s.CloseSession,
 	})
 	if err != nil {
 		_ = ikeConn.Close()
@@ -218,6 +226,7 @@ func (s *Server) Close() error {
 	engine := s.engine
 	s.mu.Unlock()
 
+	s.CloseAllSessions("shutdown")
 	if engine != nil {
 		_ = engine.Close()
 	}
