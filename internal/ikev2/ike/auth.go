@@ -21,6 +21,12 @@ func FQDNIdentity(name string) Identity {
 	return Identity{Type: payload.IDFQDN, Data: []byte(name)}
 }
 
+// RFC822Identity builds an RFC 822 (user@domain) identity, which a
+// certificate binds with an email SAN.
+func RFC822Identity(addr string) Identity {
+	return Identity{Type: payload.IDRFC822, Data: []byte(addr)}
+}
+
 // IPIdentity builds an IPv4/IPv6 identity from an IP.
 func IPIdentity(ip net.IP) Identity {
 	if v4 := ip.To4(); v4 != nil {

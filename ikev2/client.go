@@ -27,6 +27,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -930,10 +931,18 @@ func loadCAPool(caFile string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// parseIdentity interprets an identity string as an IP literal or an FQDN.
+// parseIdentity interprets an identity string as strongSwan does: an IP
+// literal, user@domain as an RFC 822 address (which a certificate binds with
+// an email SAN), "@name" as the FQDN name, and anything else as an FQDN.
 func parseIdentity(s string) ike.Identity {
 	if ip := net.ParseIP(s); ip != nil {
 		return ike.IPIdentity(ip)
+	}
+	if rest, ok := strings.CutPrefix(s, "@"); ok {
+		return ike.FQDNIdentity(rest)
+	}
+	if strings.Contains(s, "@") {
+		return ike.RFC822Identity(s)
 	}
 	return ike.FQDNIdentity(s)
 }
