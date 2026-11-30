@@ -18,6 +18,7 @@ package anyconnect
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"net"
@@ -42,6 +43,7 @@ const (
 	OptUser     = "user"
 	OptPassword = "password"
 	OptInsecure = "insecure" // skip TLS certificate verification
+	OptCA       = "ca"       // PEM bundle to verify the server against
 	OptNoDTLS   = "no-dtls"  // stay on the TLS data channel
 	OptTUNName  = "tun"
 )
@@ -62,6 +64,8 @@ type Config struct {
 	Password string // (required)
 	// Insecure skips TLS certificate verification, for self-signed test servers.
 	Insecure bool
+	// RootCAs verifies the server instead of the system's roots, when set.
+	RootCAs *x509.CertPool
 	// NoDTLS keeps the tunnel on TLS even when the server offers a UDP channel.
 	NoDTLS  bool
 	TUNName string
@@ -109,6 +113,13 @@ func parseOptions(opts map[string]string) (client.Dialer, error) {
 		}
 		cfg.Port = p
 	}
+	if path := opts[OptCA]; path != "" {
+		pool, err := loadCA(path)
+		if err != nil {
+			return nil, fmt.Errorf("anyconnect: %w", err)
+		}
+		cfg.RootCAs = pool
+	}
 	return dialer{cfg}, cfg.validate()
 }
 
@@ -135,6 +146,7 @@ func Dial(ctx context.Context, cfg Config) (client.Session, client.Result, error
 	tlsCfg := &tls.Config{
 		ServerName:         cfg.Server,
 		InsecureSkipVerify: cfg.Insecure, //nolint:gosec // opt-in; documented
+		RootCAs:            cfg.RootCAs,
 		MinVersion:         tls.VersionTLS12,
 	}
 	if cfg.PostQuantumOnly {
@@ -283,4 +295,17 @@ func parseIPList(list string) []net.IP {
 		}
 	}
 	return out
+}
+
+// loadCA reads a PEM bundle to verify the server against.
+func loadCA(path string) (*x509.CertPool, error) {
+	pem, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading CA %q: %w", path, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("CA %q contains no certificates", path)
+	}
+	return pool, nil
 }
