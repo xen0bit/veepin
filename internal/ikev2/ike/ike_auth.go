@@ -152,6 +152,13 @@ func (s *Server) handleCertAuth(sa *IKESA, hdr payload.Header, inners []payload.
 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
 		return
 	}
+	if s.cfg.CheckClientCert != nil {
+		if err := s.cfg.CheckClientCert(leaf); err != nil {
+			s.log.Warnf("ikev2: %s certificate refused: %v", remote, err)
+			s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)
+			return
+		}
+	}
 	if err := certMatchesID(leaf, sa.PeerID); err != nil {
 		s.log.Printf("ikev2: %s certificate/identity mismatch: %v", remote, err)
 		s.respondEncryptedNotify(sa, payload.IKE_AUTH, hdr.MessageID, payload.AuthenticationFailed, remote)

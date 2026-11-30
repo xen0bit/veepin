@@ -14,6 +14,7 @@ import (
 
 	"github.com/xen0bit/veepin/client"
 	"github.com/xen0bit/veepin/dataplane"
+	"github.com/xen0bit/veepin/internal/certrevoke"
 	"github.com/xen0bit/veepin/internal/ikev2/eap"
 	"github.com/xen0bit/veepin/internal/ikev2/ike"
 	"github.com/xen0bit/veepin/internal/pqpolicy"
@@ -62,6 +63,9 @@ type ServerConfig struct {
 	CertFile     string
 	KeyFile      string
 	ClientCAFile string
+	// CRLFile, if set, is a revocation list one of ClientCAFile's CAs signed:
+	// a client certificate it names is refused.
+	CRLFile string
 
 	// TCP additionally accepts RFC 8229/9329 TCP-encapsulated IKE and ESP on TCP
 	// port 4500, for clients whose network blocks UDP. It is additive: the UDP
@@ -177,12 +181,33 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		serverCert = c
 	}
 	var clientCAs *x509.CertPool
+	var revoked *certrevoke.List
 	if cfg.ClientCAFile != "" {
 		pool, err := loadCAPool(cfg.ClientCAFile)
 		if err != nil {
 			return nil, fmt.Errorf("ikev2: client CA bundle: %w", err)
 		}
 		clientCAs = pool
+	}
+	if cfg.CRLFile != "" {
+		if cfg.ClientCAFile == "" {
+			return nil, fmt.Errorf("ikev2: %s needs %s: a list is checked against the CA that signed it", OptServerCRL, OptServerClientCA)
+		}
+		bundle, err := os.ReadFile(cfg.ClientCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("ikev2: client CA bundle: %w", err)
+		}
+		cas, err := certrevoke.ParseCAs(bundle)
+		if err != nil {
+			return nil, fmt.Errorf("ikev2: client CA bundle: %w", err)
+		}
+		raw, err := os.ReadFile(cfg.CRLFile)
+		if err != nil {
+			return nil, fmt.Errorf("ikev2: %w", err)
+		}
+		if revoked, err = certrevoke.Parse(raw, cas); err != nil {
+			return nil, fmt.Errorf("ikev2: %w", err)
+		}
 	}
 	poolCIDR := cfg.Pool
 	if poolCIDR == "" {
@@ -231,6 +256,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		PublicIP:               cfg.PublicIP,
 		ServerCert:             serverCert,
 		ClientCAs:              clientCAs,
+		CheckClientCert:        revoked.Check,
 		IPTFS:                  cfg.IPTFS,
 		RequirePostQuantum:     cfg.PostQuantumOnly,
 		RequirePostQuantumAuth: cfg.PostQuantumOnly,
@@ -412,6 +438,7 @@ const (
 	OptServerCert     = "cert"      // server certificate PEM (enables certificate auth)
 	OptServerKey      = "key"       // server private-key PEM
 	OptServerClientCA = "client-ca" // CA bundle PEM enabling client certificate auth
+	OptServerCRL      = "crl"       // revocation list a client CA signed: certificates it names are refused
 	OptServerShape    = "shape"     // per-flow downstream shaping budget in bytes (0 = off)
 	OptServerIPTFS    = "iptfs"     // permit AGGFRAG (RFC 9347) for clients that request it
 	// OptServerIPTFSRate turns AGGFRAG into IP-TFS proper. It is a rate rather
@@ -444,6 +471,7 @@ func init() {
 		{Key: OptServerCert, Kind: client.OptFilePath, Help: "server certificate PEM (enables certificate auth instead of PSK)"},
 		{Key: OptServerKey, Kind: client.OptFilePath, Secret: true, Help: "server private-key PEM (with cert)"},
 		{Key: OptServerClientCA, Kind: client.OptFilePath, Help: "CA bundle PEM enabling client certificate auth"},
+		{Key: OptServerCRL, Kind: client.OptFilePath, Help: "revocation list (PEM or DER) signed by a client CA: client certificates it names are refused"},
 		client.ShapeOpt(OptServerShape, "downstream"),
 		{Key: OptServerIPTFS, Kind: client.OptBool, Help: "permit AGGFRAG / IP-TFS (RFC 9347) for clients that request it"},
 		{Key: OptServerIPTFSRate, Kind: client.OptInt, Default: "0", Help: "constant-rate IP-TFS transmission in bytes/sec on AGGFRAG SAs; 0 = aggregation only. Costs this bandwidth continuously, idle or not"},
@@ -468,6 +496,7 @@ func parseServerOptions(opts map[string]string) (client.Server, error) {
 		CertFile:        opts[OptServerCert],
 		KeyFile:         opts[OptServerKey],
 		ClientCAFile:    opts[OptServerClientCA],
+		CRLFile:         opts[OptServerCRL],
 		TCP:             opts[OptServerTCP] == "true",
 		PostQuantumOnly: pqpolicy.Requested(opts),
 		Logger:          slog.New(vlog.NewTextHandler(os.Stdout, slog.LevelInfo)),

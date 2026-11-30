@@ -51,9 +51,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 // Server option keys for client.NewServer("openvpn", opts).
 const (
-	OptServerCA         = "ca"
-	OptServerCert       = "cert"
-	OptServerKey        = "key"
+	OptServerCA   = "ca"
+	OptServerCert = "cert"
+	OptServerKey  = "key"
+	// OptServerCRL is crl-verify: a revocation list the CA signed, naming
+	// client certificates to refuse.
+	OptServerCRL        = "crl-verify"
 	OptServerListenIP   = "listen"
 	OptServerListenPort = "port"
 	OptServerPool       = "pool"
@@ -75,6 +78,7 @@ func init() {
 		{Key: OptServerCA, Kind: client.OptFilePath, Required: true, Generate: "x509-chain", Help: "path to the CA certificate PEM"},
 		{Key: OptServerCert, Kind: client.OptFilePath, Required: true, Generate: "x509-chain", Help: "path to the server certificate PEM"},
 		{Key: OptServerKey, Kind: client.OptFilePath, Required: true, Secret: true, Generate: "x509-chain", Help: "path to the server private key PEM"},
+		{Key: OptServerCRL, Kind: client.OptFilePath, Help: "path to a revocation list (PEM or DER) signed by the CA: client certificates it names are refused"},
 		{Key: OptServerTLSAuth, Kind: client.OptFilePath, Secret: true, Help: "static key adding an HMAC to every control packet"},
 		{Key: OptServerTLSCrypt, Kind: client.OptFilePath, Secret: true, Help: "static key encrypting and authenticating every control packet"},
 		{Key: OptServerAuth, Kind: client.OptStr, Help: "HMAC digest for -tls-auth: SHA1 (default) or SHA256"},
@@ -121,6 +125,11 @@ func parseServerOptions(opts map[string]string) (client.Server, error) {
 	// Both wrappings are optional, so an absent option is not an error — unlike
 	// the CA/cert/key above, which readFileOpt treats as required. The CLI always
 	// puts a key in the map, empty when the flag was not given.
+	if v := opts[OptServerCRL]; v != "" {
+		if cfg.CRL, err = os.ReadFile(v); err != nil {
+			return nil, fmt.Errorf("openvpn: crl-verify: %w", err)
+		}
+	}
 	if v := opts[OptServerTLSAuth]; v != "" {
 		if cfg.TLSAuth, err = os.ReadFile(v); err != nil {
 			return nil, fmt.Errorf("openvpn: tls-auth: %w", err)

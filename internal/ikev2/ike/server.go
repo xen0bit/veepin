@@ -39,6 +39,9 @@ type Config struct {
 	// ClientCAs, if set, enables certificate authentication for clients and is
 	// the trust anchor their certificates must chain to.
 	ClientCAs *x509.CertPool
+	// CheckClientCert, if set, runs on a client's certificate once it has
+	// chained to ClientCAs: an error refuses it (a revocation list).
+	CheckClientCert func(*x509.Certificate) error
 
 	// EAPCredentials, if non-nil, enables EAP-MSCHAPv2 username/password
 	// authentication. When a client omits the AUTH payload in IKE_AUTH (asking

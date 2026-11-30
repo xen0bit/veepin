@@ -3,10 +3,15 @@ package ike
 import (
 	"crypto"
 	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"math/big"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/xen0bit/veepin/internal/certrevoke"
 	"github.com/xen0bit/veepin/internal/vlog"
 )
 
@@ -14,7 +19,7 @@ import (
 // authentication: it presents serverCert and trusts client certificates that
 // chain to ca. Its LocalID matches the server certificate's DNS SAN so the
 // client's identity check passes.
-func certAuthServer(t *testing.T, ca *testCA, serverKey crypto.Signer) (p500, p4500 int, srv *Server, dp *capturingDataPath) {
+func certAuthServer(t *testing.T, ca *testCA, serverKey crypto.Signer, tweak ...func(*Config)) (p500, p4500 int, srv *Server, dp *capturingDataPath) {
 	t.Helper()
 	p500 = freeUDPPort(t)
 	p4500 = freeUDPPort(t)
@@ -30,6 +35,9 @@ func certAuthServer(t *testing.T, ca *testCA, serverKey crypto.Signer) (p500, p4
 			return Assignment{IP4: net.IPv4(10, 9, 9, 9), Netmask: net.IPv4(255, 255, 255, 0)}, nil
 		},
 		DataPath: dp,
+	}
+	for _, f := range tweak {
+		f(&cfg)
 	}
 	var err error
 	srv, err = NewServer(cfg)
@@ -136,3 +144,48 @@ func TestCertAuthWrongServerIDRejected(t *testing.T) {
 }
 
 func ptrID(id Identity) *Identity { return &id }
+
+// TestCertAuthRevokedClientRejected: a certificate the CA's revocation list
+// names is refused through the real handshake, while another the same CA
+// issued still connects.
+func TestCertAuthRevokedClientRejected(t *testing.T) {
+	ca := newTestCA(t)
+	revokedCred := ca.issueTLS(t, "gone.example", ecKey(t, elliptic.P256()))
+	revokedLeaf, err := x509.ParseCertificate(revokedCred.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{Number: big.NewInt(1),
+		ThisUpdate: time.Now(), NextUpdate: time.Now().Add(time.Hour),
+		RevokedCertificateEntries: []x509.RevocationListEntry{{SerialNumber: revokedLeaf.SerialNumber, RevocationTime: time.Now()}}},
+		ca.cert, ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := certrevoke.Parse(der, []*x509.Certificate{ca.cert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p500, p4500, srv, _ := certAuthServer(t, ca, ecKey(t, elliptic.P256()), func(c *Config) { c.CheckClientCert = list.Check })
+	defer srv.Close()
+
+	dial := func(id string, cred *tls.Certificate) error {
+		client := NewClient(ClientConfig{
+			ServerHost: "127.0.0.1", ServerPort: p500, NATTPort: p4500,
+			LocalID:    FQDNIdentity(id),
+			RemoteID:   ptrID(FQDNIdentity("vpn.example")),
+			ClientCert: cred,
+			CARoots:    ca.pool,
+			Logger:     vlog.Discard(),
+		})
+		_, err := client.Connect()
+		client.Close()
+		return err
+	}
+	if err := dial("gone.example", revokedCred); err == nil {
+		t.Error("the server accepted a revoked certificate")
+	}
+	if err := dial("kept.example", ca.issueTLS(t, "kept.example", ecKey(t, elliptic.P256()))); err != nil {
+		t.Errorf("a certificate the list doesn't name: %v", err)
+	}
+}

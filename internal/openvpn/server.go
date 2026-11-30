@@ -16,6 +16,7 @@ import (
 
 	"github.com/xen0bit/veepin/client"
 	"github.com/xen0bit/veepin/dataplane"
+	"github.com/xen0bit/veepin/internal/certrevoke"
 	"github.com/xen0bit/veepin/internal/openvpn/control"
 	"github.com/xen0bit/veepin/internal/openvpn/data"
 	"github.com/xen0bit/veepin/internal/openvpn/keys"
@@ -35,6 +36,9 @@ type ServerConfig struct {
 	CA   []byte
 	Cert []byte
 	Key  []byte
+	// CRL, if set, is a revocation list (PEM or DER) signed by the CA: a
+	// client certificate it names is refused. See certrevoke.
+	CRL []byte
 
 	// ListenIP is the local address to bind the UDP socket on; empty binds all.
 	ListenIP string
@@ -937,6 +941,16 @@ func serverTLSConfig(cfg *ServerConfig) (*tls.Config, error) {
 	if !pool.AppendCertsFromPEM(cfg.CA) {
 		return nil, errors.New("ca: no certificates parsed")
 	}
+	var revoked *certrevoke.List
+	if len(cfg.CRL) > 0 {
+		cas, err := certrevoke.ParseCAs(cfg.CA)
+		if err != nil {
+			return nil, fmt.Errorf("ca: %w", err)
+		}
+		if revoked, err = certrevoke.Parse(cfg.CRL, cas); err != nil {
+			return nil, err
+		}
+	}
 	tlsCfg := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS12,
@@ -968,6 +982,18 @@ func serverTLSConfig(cfg *ServerConfig) (*tls.Config, error) {
 		SessionTicketsDisabled: true,
 		ClientAuth:             tls.RequireAndVerifyClientCert,
 		ClientCAs:              pool,
+	}
+	if revoked != nil {
+		// Runs after the chain verified, and before pqpolicy's own check,
+		// which HardenTLS chains after this one.
+		tlsCfg.VerifyPeerCertificate = func(_ [][]byte, chains [][]*x509.Certificate) error {
+			for _, c := range chains {
+				if len(c) > 0 {
+					return revoked.Check(c[0])
+				}
+			}
+			return nil
+		}
 	}
 	if cfg.PostQuantumOnly {
 		// This was declared, set from the registry, and never read: `veepin
