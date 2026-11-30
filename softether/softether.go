@@ -20,6 +20,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/xen0bit/veepin/client"
 	"github.com/xen0bit/veepin/dataplane"
@@ -211,11 +212,17 @@ func Dial(ctx context.Context, cfg Config) (*Session, client.Result, error) {
 
 	sess := &Session{cs: cs, tap: tap, done: make(chan struct{})}
 	sess.pump()
-	return sess, client.Result{
+	res := client.Result{
 		TUNName: tap.Name(),
 		Layer2:  true,
 		MTU:     1500,
-	}, nil
+	}
+	// A veepin server names the address it gave the session; a real one
+	// leaves it to DHCP inside the segment.
+	if ip := cs.AssignedIP().To4(); ip != nil {
+		res.AssignedIP, res.Netmask = ip, net.IPv4(255, 255, 255, 0)
+	}
+	return sess, res, nil
 }
 
 // Wait blocks until the tunnel ends: either the caller cancels, or a pump
@@ -292,6 +299,10 @@ func init() {
 
 // Server is a SoftEther VPN server.
 type Server struct {
+	// SessionHub makes the server a client.SessionReporter: a session opens
+	// once a login proved its password, with the address it was given.
+	client.SessionHub
+
 	tap        *dataplane.TUN
 	server     *softether.Server
 	ln         net.Listener
@@ -312,6 +323,9 @@ type Server struct {
 //
 // The read loop runs until the TAP is closed, which Close does.
 func (s *Server) pumpTAP() {
+	if ifc, err := net.InterfaceByName(s.tap.Name()); err == nil && len(ifc.HardwareAddr) == 6 {
+		s.server.SetLocalMAC(softether.MACAddr(ifc.HardwareAddr))
+	}
 	s.server.AttachLocal(func(frame []byte) error {
 		_, err := s.tap.Write(frame)
 		return err
@@ -403,6 +417,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		logger = vlog.Text(os.Stderr)
 	}
 	srv.SetLogger(logger.Printf)
+	out := &Server{}
+	srv.SetSessionHooks(func(user string, ip net.IP, remote net.Addr) uint64 {
+		return out.OpenSession(client.SessionEvent{User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(remote)})
+	}, func(id uint64) { out.CloseSession(id, "disconnected", time.Time{}) })
 
 	if cfg.Shape > 0 {
 		srv.SetShaper(dataplane.NewShaper(dataplane.ShapeConfig{Bytes: cfg.Shape}), tunnelMTU+ethHeaderLen)
@@ -416,15 +434,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if port == 0 {
 		port = softether.DefaultPort
 	}
-	return &Server{
-		tap:        tap,
-		server:     srv,
-		tlsCfg:     tlsCfg,
-		listenIP:   listenIP,
-		listenPort: port,
-		log:        logger,
-		closed:     make(chan struct{}),
-	}, nil
+	out.tap, out.server, out.tlsCfg = tap, srv, tlsCfg
+	out.listenIP, out.listenPort, out.log, out.closed = listenIP, port, logger, make(chan struct{})
+	return out, nil
 }
 
 // ListenAndServe binds the TLS listener and starts serving. Per the contract in
@@ -447,6 +459,7 @@ func (s *Server) ListenAndServe() error {
 
 // Close shuts down the server.
 func (s *Server) Close() error {
+	s.CloseAllSessions("shutdown") // before the connections close, which would say "disconnected"
 	s.server.Close()
 	if s.ln != nil {
 		s.ln.Close()

@@ -74,6 +74,8 @@ type ServerSession struct {
 	username      string
 	hubName       string
 	assignedIP    net.IP
+	// sessionID is what openSession returned, 0 before.
+	sessionID uint64
 
 	// Random challenge sent in the hello response.
 	random [sha0Size]byte
@@ -121,6 +123,11 @@ type Server struct {
 	assignedMu sync.Mutex
 	assigned   map[PortID]net.IP
 
+	// openSession and closeSession report a session once its login proved a
+	// password, and when it ends (SetSessionHooks); nil reports nothing.
+	openSession  func(user string, ip net.IP, remote net.Addr) uint64
+	closeSession func(id uint64)
+
 	// shaper pads outbound frames so an inner flow's size pattern does not
 	// survive encapsulation, and shapeMTU is the frame-level target. Nil means
 	// no shaping, which is the default -- see doc/traffic-shaping.md.
@@ -133,6 +140,9 @@ type Server struct {
 	// deadlock gets written later.
 	localMu sync.RWMutex
 	local   *localPort
+	// localMAC is the server's own interface's (SetLocalMAC), for proxyARP.
+	localMAC    MACAddr
+	hasLocalMAC bool
 }
 
 // NewServer creates a SoftEther VPN server. creds authenticates logins; passing
@@ -220,6 +230,13 @@ func SingleUser(username, password string) CredentialLookup {
 	}
 }
 
+// SetSessionHooks reports sessions: open once a login proved its password,
+// with the address the session was given, and close, with open's ID, when it
+// ends. Call before Serve.
+func (s *Server) SetSessionHooks(open func(user string, ip net.IP, remote net.Addr) uint64, close func(id uint64)) {
+	s.openSession, s.closeSession = open, close
+}
+
 // SetLogger sets the server's log function.
 func (s *Server) SetLogger(f func(string, ...interface{})) {
 	if f != nil {
@@ -288,6 +305,9 @@ func (s *Server) handleConn(raw net.Conn) {
 	// what the `err != nil` check did anyway -- the check was never false.
 	s.logf("softether: session %d: %v", port, ss.exchange())
 
+	if ss.sessionID != 0 && s.closeSession != nil {
+		s.closeSession(ss.sessionID)
+	}
 	s.removeSession(port)
 	s.releaseAddress(port)
 	s.bridge.RemovePort(port)
@@ -322,6 +342,9 @@ func (ss *ServerSession) exchange() error {
 
 	ss.authenticated.Store(true)
 	ss.logf("softether: session %d authenticated as %q", ss.port, ss.username)
+	if ss.srv.openSession != nil {
+		ss.sessionID = ss.srv.openSession(ss.username, ss.assignedIP, ss.conn.RemoteAddr())
+	}
 
 	// Phase 3: Frame forwarding loop.
 	return ss.frameLoop()
@@ -407,6 +430,12 @@ func (ss *ServerSession) authenticate() (bool, error) {
 	// the peer the value we wanted by accident rather than by statement.
 	addPolicy(resp, defaultPolicy(1))
 	resp.Add("vlan_id", TypeInt, IntValue(0))
+	// assigned_ip is veepin's own extension (a real client ignores it): the
+	// segment has no DHCP server, so without it a client's interface comes up
+	// with no address. A real server sends none; see the client's login.
+	if ss.assignedIP != nil {
+		resp.Add("assigned_ip", TypeStr, StrValue(ss.assignedIP.String()))
+	}
 
 	if err := ss.writePack(resp); err != nil {
 		return false, err
@@ -440,6 +469,10 @@ func (ss *ServerSession) frameLoop() error {
 
 		frame, ok := ParseFrame(raw)
 		if !ok {
+			continue
+		}
+		if reply, ok := ss.srv.proxyARP(raw); ok {
+			_ = ss.writeFrame(reply)
 			continue
 		}
 
@@ -516,6 +549,10 @@ type ClientSession struct {
 // value is what a server that stated none leaves behind, which is why Access
 // being false is not on its own a reason to conclude anything.
 func (cs *ClientSession) Policy() Policy { return cs.policy }
+
+// AssignedIP is the address a veepin server gave the session (assigned_ip),
+// nil from a server that gave none, as a real one doesn't.
+func (cs *ClientSession) AssignedIP() net.IP { return cs.assignedIP }
 
 // Connect dials a SoftEther VPN server and performs the control exchange.
 func Connect(serverAddr string, tlsCfg *tls.Config, username, password, hubName string) (*ClientSession, error) {
