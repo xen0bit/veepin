@@ -162,7 +162,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 		pqpolicy.HardenTLS(tlsCfg)
 	}
-	ln, err := tls.Listen("tcp", net.JoinHostPort(cfg.ListenIP, strconv.Itoa(port)), tlsCfg)
+	ln, err := client.ListenTLS(net.JoinHostPort(cfg.ListenIP, strconv.Itoa(port)), tlsCfg)
 	if err != nil {
 		return nil, fmt.Errorf("anyconnect: listen: %w", err)
 	}

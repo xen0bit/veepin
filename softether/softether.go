@@ -445,7 +445,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 // client/client.go, NewServer opened the TAP and validated; the socket is bound
 // only here.
 func (s *Server) ListenAndServe() error {
-	ln, err := tls.Listen("tcp", net.JoinHostPort(s.listenIP, strconv.Itoa(s.listenPort)), s.tlsCfg)
+	ln, err := client.ListenTLS(net.JoinHostPort(s.listenIP, strconv.Itoa(s.listenPort)), s.tlsCfg)
 	if err != nil {
 		return fmt.Errorf("softether: listen: %w", err)
 	}

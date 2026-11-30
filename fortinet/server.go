@@ -246,7 +246,7 @@ func (s *Server) ListenAndServe() error {
 		listenIP = "0.0.0.0"
 	}
 	addr := net.JoinHostPort(listenIP, strconv.Itoa(port))
-	ln, err := tls.Listen("tcp", addr, s.tlsCfg)
+	ln, err := client.ListenTLS(addr, s.tlsCfg)
 	if err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("fortinet: listen: %w", err)

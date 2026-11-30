@@ -223,7 +223,7 @@ func (s *Server) Network() *net.IPNet { return s.pool.Network() }
 // ListenAndServe binds the TLS listener, starts the TUN read loop, and serves
 // clients until Close. It blocks.
 func (s *Server) ListenAndServe() error {
-	ln, err := tls.Listen("tcp", s.listenAddr.String(), s.tlsCfg)
+	ln, err := client.ListenTLS(s.listenAddr.String(), s.tlsCfg)
 	if err != nil {
 		return fmt.Errorf("sstp: listen: %w", err)
 	}

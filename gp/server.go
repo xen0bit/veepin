@@ -232,7 +232,7 @@ func (s *Server) ListenAndServe() error {
 	if listenIP == "" {
 		listenIP = "0.0.0.0"
 	}
-	ln, err := tls.Listen("tcp", net.JoinHostPort(listenIP, strconv.Itoa(port)), s.tlsCfg)
+	ln, err := client.ListenTLS(net.JoinHostPort(listenIP, strconv.Itoa(port)), s.tlsCfg)
 	if err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("gp: listen: %w", err)
