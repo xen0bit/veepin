@@ -156,8 +156,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		DNS:      cfg.DNS,
 		Shape:    cfg.Shape,
 		Logger:   logger,
-		OpenSession: func(user string, ip net.IP, outer *net.UDPAddr) uint64 {
-			return out.OpenSession(client.SessionEvent{User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(outer)})
+		OpenSession: func(user string, ip net.IP, outer *net.UDPAddr, end func()) uint64 {
+			id := out.OpenSession(client.SessionEvent{User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(outer)})
+			out.SetSessionEnder(id, end)
+			return id
 		},
 		CloseSession: func(id uint64) { out.CloseSession(id, "disconnected", time.Time{}) },
 	})

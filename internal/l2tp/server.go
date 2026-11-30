@@ -37,7 +37,7 @@ type ServerConfig struct {
 	// OpenSession and CloseSession report a session: open once PPP proved the
 	// user and brought the network up with their address, and close, with
 	// open's ID, when it ends. Either may be nil.
-	OpenSession  func(user string, ip net.IP, outer *net.UDPAddr) uint64
+	OpenSession  func(user string, ip net.IP, outer *net.UDPAddr, end func()) uint64
 	CloseSession func(id uint64)
 }
 
@@ -557,7 +557,10 @@ func (h serverPPP) NetworkUp() {
 		h.p.mu.Lock()
 		outer := h.p.nattAddr
 		h.p.mu.Unlock()
-		h.p.sessionID.Store(h.p.srv.cfg.OpenSession(*u, ip, outer))
+		p := h.p
+		p.sessionID.Store(p.srv.cfg.OpenSession(*u, ip, outer, func() {
+			p.srv.removePeer(p, errors.New("l2tp: ended from outside"))
+		}))
 	}
 }
 func (h serverPPP) Closed(err error) { h.p.srv.removePeer(h.p, err) }

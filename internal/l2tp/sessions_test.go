@@ -22,7 +22,7 @@ func TestSessionsOpenOnPPPAndCloseOnDelete(t *testing.T) {
 	opened, closed := make(chan string, 2), make(chan uint64, 2)
 	server := NewServer(ikeConn, nattConn, newFakeTUN(), ServerConfig{
 		PSK: []byte("secret"), Users: map[string]string{"alice": "password"}, Pool: pool, Gateway: gateway,
-		OpenSession: func(user string, ip net.IP, outer *net.UDPAddr) uint64 {
+		OpenSession: func(user string, ip net.IP, outer *net.UDPAddr, _ func()) uint64 {
 			opened <- user + " " + ip.String()
 			return 5
 		},

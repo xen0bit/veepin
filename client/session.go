@@ -18,6 +18,7 @@ package client
 
 import (
 	"cmp"
+	"errors"
 	"net"
 	"net/netip"
 	"slices"
@@ -73,6 +74,68 @@ type SessionHub struct {
 	hook func(SessionEvent)
 	next uint64
 	open map[uint64]SessionEvent
+	// enders end an open session from outside (SetSessionEnder), and kicked
+	// marks one KickSession is ending, so its close says "kicked".
+	enders map[uint64]func()
+	kicked map[uint64]bool
+}
+
+// ErrNoSession is KickSession's answer for a session that isn't open (or
+// opened at another time: a listener that restarted reuses IDs).
+var ErrNoSession = errors.New("no such session open")
+
+// ErrNotKickable is KickSession's answer for a session its server can't end
+// from outside.
+var ErrNotKickable = errors.New("this server can't end a session from outside")
+
+// SessionKicker is a SessionReporter whose sessions can be ended from outside:
+// a person disconnecting someone, through the edge. A kicked client may
+// connect again if its credential still stands; keeping it out is revoking
+// that.
+type SessionKicker interface {
+	KickSession(id uint64, opened time.Time) error
+}
+
+// SetSessionEnder registers how session id is ended from outside: closing
+// its connection, or tearing down its SA. The server's own teardown then
+// closes the session as usual, and KickSession makes sure it says "kicked".
+func (h *SessionHub) SetSessionEnder(id uint64, end func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.open[id]; !ok || end == nil {
+		return
+	}
+	if h.enders == nil {
+		h.enders = map[uint64]func(){}
+	}
+	h.enders[id] = end
+}
+
+// KickSession ends session id, if it is open and opened at opened (to the
+// millisecond; zero matches any): the reason it closes with is "kicked".
+func (h *SessionHub) KickSession(id uint64, opened time.Time) error {
+	h.mu.Lock()
+	ev, ok := h.open[id]
+	if !ok || (!opened.IsZero() && ev.Time.UnixMilli() != opened.UnixMilli()) {
+		h.mu.Unlock()
+		return ErrNoSession
+	}
+	end := h.enders[id]
+	if end == nil {
+		h.mu.Unlock()
+		return ErrNotKickable
+	}
+	if h.kicked == nil {
+		h.kicked = map[uint64]bool{}
+	}
+	h.kicked[id] = true
+	h.mu.Unlock()
+	end()
+	// The server's teardown may report the close later, or on another
+	// goroutine: closing here makes the kick's report certain, and theirs a
+	// no-op.
+	h.CloseSession(id, "kicked", time.Time{})
+	return nil
 }
 
 // SetSessionHook installs f. Sessions already open are replayed to it as opens,
@@ -134,6 +197,11 @@ func (h *SessionHub) closeLocked(id uint64, reason string, at time.Time) {
 		return
 	}
 	delete(h.open, id)
+	delete(h.enders, id)
+	if h.kicked[id] {
+		delete(h.kicked, id)
+		reason = "kicked"
+	}
 	if at.IsZero() {
 		at = time.Now()
 	}

@@ -276,6 +276,7 @@ func (s *Server) serveConn(conn net.Conn) {
 		sess.hubID = s.cfg.Sessions.OpenSession(client.SessionEvent{
 			User: info.User, Auth: "password", Addrs: []netip.Prefix{netip.PrefixFrom(addr, 32)}, Outer: client.OuterOf(conn.RemoteAddr()),
 		})
+		s.cfg.Sessions.SetSessionEnder(sess.hubID, func() { _ = conn.Close() })
 	}
 	s.mu.Unlock()
 	s.logger.Printf("pulse: %s authenticated as %q, assigned %s", conn.RemoteAddr(), info.User, inner)

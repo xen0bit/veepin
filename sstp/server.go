@@ -509,6 +509,7 @@ func (c *sstpClient) maybeUp() {
 		c.session.Store(c.srv.OpenSession(client.SessionEvent{
 			User: c.username, Auth: "password", Addrs: client.HostPrefixes(c.assignedIP), Outer: client.OuterOf(c.conn.RemoteAddr()),
 		}))
+		c.srv.SetSessionEnder(c.session.Load(), func() { _ = c.conn.Close() })
 		c.srv.logger.Printf("sstp: client %s up, assigned %s", c.conn.RemoteAddr(), c.assignedIP)
 	})
 }

@@ -253,7 +253,7 @@ func TestSessionsAreReportedWithTheirAddress(t *testing.T) {
 		id   uint64
 	}
 	opened, closed := make(chan event, 4), make(chan uint64, 4)
-	server.SetSessionHooks(func(user string, ip net.IP, _ net.Addr) uint64 {
+	server.SetSessionHooks(func(user string, ip net.IP, _ net.Addr, _ func()) uint64 {
 		opened <- event{user, ip.String(), 7}
 		return 7
 	}, func(id uint64) { closed <- id })

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -117,5 +118,47 @@ func TestASessionsOuterAddressIsUnmapped(t *testing.T) {
 	h.OpenSession(SessionEvent{User: "f", Outer: netip.MustParseAddrPort("[::ffff:198.51.100.7]:51820")})
 	if got := r.evs[0].Outer.String(); got != "198.51.100.7:51820" {
 		t.Errorf("outer = %s, want 198.51.100.7:51820", got)
+	}
+}
+
+// A session is kicked only if it is open and opened when the kicker says (a
+// restarted listener reuses IDs), only if its server can end it, and its
+// close says "kicked" however the server's teardown reports it.
+func TestKickSession(t *testing.T) {
+	var h SessionHub
+	var events []SessionEvent
+	h.SetSessionHook(func(ev SessionEvent) { events = append(events, ev) })
+	id := h.OpenSession(SessionEvent{User: "carol", Auth: "password"})
+	opened := events[0].Time
+
+	if err := h.KickSession(id, opened); !errors.Is(err, ErrNotKickable) {
+		t.Fatalf("a session with no ender: %v", err)
+	}
+	ended := 0
+	h.SetSessionEnder(id, func() {
+		ended++
+		h.CloseSession(id, "disconnected", time.Time{}) // the server's own teardown
+	})
+	if err := h.KickSession(id, opened.Add(time.Second)); !errors.Is(err, ErrNoSession) || ended != 0 {
+		t.Fatalf("a session opened at another time: %v, ended %d", err, ended)
+	}
+	if err := h.KickSession(id+1, time.Time{}); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("an unknown session: %v", err)
+	}
+	if err := h.KickSession(id, opened); err != nil || ended != 1 {
+		t.Fatalf("kick: %v, ended %d", err, ended)
+	}
+	if last := events[len(events)-1]; last.Open || last.Reason != "kicked" || len(events) != 2 {
+		t.Fatalf("events %+v", events)
+	}
+	if err := h.KickSession(id, opened); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("kicked twice: %v", err)
+	}
+
+	// A server whose teardown reports nothing still has its session closed.
+	id2 := h.OpenSession(SessionEvent{User: "dave"})
+	h.SetSessionEnder(id2, func() {})
+	if err := h.KickSession(id2, time.Time{}); err != nil || len(h.OpenSessions()) != 0 {
+		t.Fatalf("kick: %v, open %v", err, h.OpenSessions())
 	}
 }

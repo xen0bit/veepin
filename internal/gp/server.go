@@ -271,6 +271,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		sess.hubID = s.cfg.Sessions.OpenSession(client.SessionEvent{
 			User: req.User, Auth: "password", Addrs: client.HostPrefixes(addr), Outer: outer,
 		})
+		// release ends whichever data path it took, and the login itself.
+		s.cfg.Sessions.SetSessionEnder(sess.hubID, func() { s.release(cookie, sess) })
 	}
 	s.mu.Lock()
 	s.expireSessionsLocked()

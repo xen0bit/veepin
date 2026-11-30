@@ -92,6 +92,7 @@ type Server struct {
 	dtls       *udpmux.Mux                // the UDP data channel, once ServeDTLS runs
 	pending2FA map[string]*challengeState // reqid -> a login awaiting its second factor
 	pending    map[string]net.IP          // cookie -> assigned address, between login and tunnel
+	ended      map[string]struct{}        // cookies of logins ended from outside (endLogin)
 	sessionOf  map[netip.Addr]uint64      // assigned address -> its client.SessionHub session
 	links      map[netip.Addr]*pppLink    // assigned address -> active tunnel
 	byCookie   map[string]*pppLink        // cookie -> active tunnel, so a later DTLS
@@ -133,6 +134,7 @@ func NewServer(cfg ServerConfig, tun io.ReadWriteCloser) (*Server, error) {
 		log:        logger,
 		shaper:     shaper,
 		pending:    map[string]net.IP{},
+		ended:      map[string]struct{}{},
 		sessionOf:  map[netip.Addr]uint64{},
 		pending2FA: map[string]*challengeState{},
 		lastTOTP:   map[string]uint64{},
@@ -322,6 +324,9 @@ func (s *Server) grantSession(w http.ResponseWriter, r *http.Request, username, 
 			User: username, Auth: auth, Addrs: client.HostPrefixes(addr), Outer: outer,
 		})
 	}
+	if sessionID != 0 {
+		s.cfg.Sessions.SetSessionEnder(sessionID, func() { s.endLogin(cookie, addr) })
+	}
 	s.mu.Lock()
 	s.pending[cookie] = addr
 	if sessionID != 0 {
@@ -416,7 +421,12 @@ func (s *Server) runServerLink(conn net.Conn, reader io.Reader, addr net.IP, dat
 	if cookie != "" {
 		s.byCookie[cookie] = link
 	}
+	_, ended := s.ended[cookie]
 	s.mu.Unlock()
+	if ended {
+		// Ended between its login and this tunnel (endLogin).
+		_ = conn.Close()
+	}
 	carrier := "TLS"
 	if datagram {
 		carrier = "DTLS"
@@ -434,6 +444,7 @@ func (s *Server) runServerLink(conn net.Conn, reader io.Reader, addr net.IP, dat
 	if s.byCookie[cookie] == link {
 		delete(s.byCookie, cookie)
 	}
+	delete(s.ended, cookie)
 	s.mu.Unlock()
 	s.releaseAddr(addr)
 	s.log.Printf("fortinet: tunnel for %s (%s) closed", addr, carrier)
@@ -502,6 +513,25 @@ func (s *Server) Close() error {
 		return s.tun.Close()
 	}
 	return nil
+}
+
+// endLogin ends a login from outside: its tunnel, if it has one, whose end
+// releases the address; else the address it holds. Its cookie opens nothing
+// after.
+func (s *Server) endLogin(cookie string, addr net.IP) {
+	s.mu.Lock()
+	_, pending := s.pending[cookie]
+	delete(s.pending, cookie)
+	link := s.byCookie[cookie]
+	s.ended[cookie] = struct{}{}
+	s.mu.Unlock()
+	switch {
+	case link != nil:
+		_ = link.conn.Close()
+	case pending:
+		s.gate.Done()
+		s.releaseAddr(addr)
+	}
 }
 
 func (s *Server) cookieAddr(r *http.Request) (net.IP, bool) {

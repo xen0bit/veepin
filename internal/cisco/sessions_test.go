@@ -13,7 +13,7 @@ type sessionLog struct {
 
 func newSessionLog(c *ServerConfig) *sessionLog {
 	l := &sessionLog{opened: make(chan string, 4), closed: make(chan string, 4)}
-	c.OpenSession = func(user string, ip net.IP, _ *net.UDPAddr) uint64 {
+	c.OpenSession = func(user string, ip net.IP, _ *net.UDPAddr, _ func()) uint64 {
 		l.opened <- user + " " + ip.String()
 		return 9
 	}

@@ -418,8 +418,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	srv.SetLogger(logger.Printf)
 	out := &Server{}
-	srv.SetSessionHooks(func(user string, ip net.IP, remote net.Addr) uint64 {
-		return out.OpenSession(client.SessionEvent{User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(remote)})
+	srv.SetSessionHooks(func(user string, ip net.IP, remote net.Addr, end func()) uint64 {
+		id := out.OpenSession(client.SessionEvent{User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(remote)})
+		out.SetSessionEnder(id, end)
+		return id
 	}, func(id uint64) { out.CloseSession(id, "disconnected", time.Time{}) })
 
 	if cfg.Shape > 0 {

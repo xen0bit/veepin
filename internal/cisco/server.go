@@ -65,9 +65,9 @@ type ServerConfig struct {
 	DPDDelay, DPDTimeout time.Duration
 
 	// OpenSession and CloseSession report a session: open once XAuth proved
-	// the user and phase 2 gave them their address, and close, with open's
-	// ID, when it ends. Either may be nil.
-	OpenSession  func(user string, ip net.IP, outer *net.UDPAddr) uint64
+	// the user and phase 2 gave them their address, with how to end it from
+	// outside, and close, with open's ID, when it ends. Either may be nil.
+	OpenSession  func(user string, ip net.IP, outer *net.UDPAddr, end func()) uint64
 	CloseSession func(id uint64, reason string, at time.Time)
 }
 
@@ -513,7 +513,9 @@ func (p *serverPeer) Established(r ikev1.Result) {
 	p.establishedAt.Store(time.Now().Unix())
 	if p.srv.cfg.OpenSession != nil {
 		// XAuth proved the user, and phase 2 tied the tunnel to that proof.
-		p.sessionID.Store(p.srv.cfg.OpenSession(r.User, ip, p.addr))
+		p.sessionID.Store(p.srv.cfg.OpenSession(r.User, ip, p.addr, func() {
+			p.srv.endPeer(p, "kicked", time.Time{}, errors.New("cisco: ended from outside"))
+		}))
 	}
 	p.srv.logger.Printf("cisco: SA established with %s for user %q, assigned %s (spi in=%#x out=%#x)",
 		p.addr, r.User, ip, r.InSPI, r.OutSPI)

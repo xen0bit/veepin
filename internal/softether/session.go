@@ -125,7 +125,7 @@ type Server struct {
 
 	// openSession and closeSession report a session once its login proved a
 	// password, and when it ends (SetSessionHooks); nil reports nothing.
-	openSession  func(user string, ip net.IP, remote net.Addr) uint64
+	openSession  func(user string, ip net.IP, remote net.Addr, end func()) uint64
 	closeSession func(id uint64)
 
 	// shaper pads outbound frames so an inner flow's size pattern does not
@@ -231,9 +231,9 @@ func SingleUser(username, password string) CredentialLookup {
 }
 
 // SetSessionHooks reports sessions: open once a login proved its password,
-// with the address the session was given, and close, with open's ID, when it
-// ends. Call before Serve.
-func (s *Server) SetSessionHooks(open func(user string, ip net.IP, remote net.Addr) uint64, close func(id uint64)) {
+// with the address the session was given and how to end it from outside, and
+// close, with open's ID, when it ends. Call before Serve.
+func (s *Server) SetSessionHooks(open func(user string, ip net.IP, remote net.Addr, end func()) uint64, close func(id uint64)) {
 	s.openSession, s.closeSession = open, close
 }
 
@@ -343,7 +343,7 @@ func (ss *ServerSession) exchange() error {
 	ss.authenticated.Store(true)
 	ss.logf("softether: session %d authenticated as %q", ss.port, ss.username)
 	if ss.srv.openSession != nil {
-		ss.sessionID = ss.srv.openSession(ss.username, ss.assignedIP, ss.conn.RemoteAddr())
+		ss.sessionID = ss.srv.openSession(ss.username, ss.assignedIP, ss.conn.RemoteAddr(), func() { _ = ss.conn.Close() })
 	}
 
 	// Phase 3: Frame forwarding loop.

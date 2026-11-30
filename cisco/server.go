@@ -198,8 +198,10 @@ func (s *Server) ListenAndServe() error {
 		Shape:        s.cfg.Shape,
 		MTU:          client.DefaultTunnelMTU,
 		Logger:       vlog.From(s.cfg.Logger),
-		OpenSession: func(user string, ip net.IP, outer *net.UDPAddr) uint64 {
-			return s.OpenSession(client.SessionEvent{User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(outer)})
+		OpenSession: func(user string, ip net.IP, outer *net.UDPAddr, end func()) uint64 {
+			id := s.OpenSession(client.SessionEvent{User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(outer)})
+			s.SetSessionEnder(id, end)
+			return id
 		},
 		CloseSession: s.CloseSession,
 	})

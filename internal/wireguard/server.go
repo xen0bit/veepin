@@ -422,6 +422,8 @@ func (s *Server) handleInitiation(pkt []byte, from *net.UDPAddr) {
 			Addrs: peer.allowedIPs,
 			Outer: from.AddrPort(),
 		})
+		p, id := peer, peer.session
+		s.SetSessionEnder(id, func() { s.endPeerSession(p, id) })
 	}
 	s.mu.Unlock()
 
@@ -510,6 +512,23 @@ func (s *Server) sweepSessions(every time.Duration) {
 		case <-t.C:
 			s.closeExpiredSessions(time.Now())
 		}
+	}
+}
+
+// endPeerSession drops a peer's keys, ending its session from outside: its
+// packets stop decrypting, and its next handshake is a new session. The peer
+// itself stays configured, so a client still holding its key comes back.
+func (s *Server) endPeerSession(p *serverPeer, id uint64) {
+	s.mu.Lock()
+	if p.session != id {
+		s.mu.Unlock()
+		return
+	}
+	t := p.tunnel
+	p.tunnel, p.session = nil, 0
+	s.mu.Unlock()
+	if t != nil {
+		s.pump.RemoveTunnel(t)
 	}
 }
 

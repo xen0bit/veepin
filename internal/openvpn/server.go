@@ -715,6 +715,7 @@ func (s *Server) openClientSession(cl *serverClient, peers []*x509.Certificate) 
 	cl.session = s.OpenSession(client.SessionEvent{
 		Time: cl.upAt, User: user, Auth: "certificate", Addrs: cl.tunnel.routes, Outer: client.OuterOf(cl.addr),
 	})
+	s.SetSessionEnder(cl.session, func() { s.reapClientAs(cl, "ended from outside", "kicked", time.Time{}) })
 }
 
 // reapIfSilent reaps a client silent past pingRestart, closing its session as

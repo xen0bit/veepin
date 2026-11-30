@@ -279,6 +279,8 @@ func (s *Server) serveConnect(conn net.Conn, br *bufio.Reader, cookie string) (*
 		c.session = s.cfg.Sessions.OpenSession(client.SessionEvent{
 			User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(conn.RemoteAddr()),
 		})
+		// Ending the connection ends the tunnel: removeClient follows.
+		s.cfg.Sessions.SetSessionEnder(c.session, func() { _ = conn.Close() })
 	}
 	if err := writeConnectOK(conn, hdr); err != nil {
 		s.removeClient(c) // the route, any DTLS offer, the address and the session

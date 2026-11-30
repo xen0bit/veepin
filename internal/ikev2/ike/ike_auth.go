@@ -766,4 +766,6 @@ func (s *Server) openSession(sa *IKESA, remote *net.UDPAddr) {
 	sa.session = s.cfg.Sessions.OpenSession(client.SessionEvent{
 		User: user, Auth: sa.peerAuth, Addrs: addrs, Outer: outer,
 	})
+	id := sa.session
+	s.cfg.Sessions.SetSessionEnder(id, func() { s.endSession(id) })
 }

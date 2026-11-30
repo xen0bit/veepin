@@ -213,6 +213,26 @@ func (s *Server) handleResponse(pkt []byte, hdr payload.Header, remote *net.UDPA
 	sa.dpd = nil
 }
 
+// endSession ends session id from outside: the IKE SA holding it now (a rekey
+// moves the session to its successor) is torn down as endSA does.
+func (s *Server) endSession(id uint64) {
+	s.mu.Lock()
+	sas := make([]*IKESA, 0, len(s.byRSPI))
+	for _, sa := range s.byRSPI {
+		sas = append(sas, sa)
+	}
+	s.mu.Unlock()
+	for _, sa := range sas {
+		sa.mu.Lock()
+		if sa.session == id {
+			s.endSA(sa, "kicked", time.Time{})
+			sa.mu.Unlock()
+			return
+		}
+		sa.mu.Unlock()
+	}
+}
+
 // endSA tears an SA down without the peer: its Child SAs leave the data path,
 // its lease returns to the pool, and its session closes with reason, at at.
 // sa.mu must be held.
