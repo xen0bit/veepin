@@ -458,7 +458,7 @@ func serverSSHConfig(cfg *ServerConfig) (*cryptossh.ServerConfig, error) {
 			// The stored secret may be a bcrypt verifier rather than the
 			// password: SSH password auth carries the password itself, so the
 			// server never needs to hold one (see internal/userdb).
-			if want, ok := users[conn.User()]; ok && userdb.Verify(want, string(pass)) {
+			if userdb.Check(users, conn.User(), string(pass)) {
 				return &cryptossh.Permissions{Extensions: map[string]string{extAuth: "password", extUser: conn.User()}}, nil
 			}
 			return nil, fmt.Errorf("ssh: authentication failed")

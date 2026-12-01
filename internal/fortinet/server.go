@@ -196,8 +196,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	pass, ok := s.cfg.Users[req.Username]
-	if !ok || !userdb.Verify(pass, req.Password) {
+	if !userdb.Check(s.cfg.Users, req.Username, req.Password) {
 		s.log.Warnf("fortinet: login failed for %q", req.Username)
 		// FortiOS answers a bad login with ret=1 on a permit-all portal or an
 		// error page otherwise; a plain 403 is unambiguous and is what a client

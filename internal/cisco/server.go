@@ -337,8 +337,7 @@ func (s *Server) groupKey(group string) ([]byte, bool) {
 // stored secret may be a bcrypt verifier: XAuth carries the password itself, so
 // the gateway never needs to hold one.
 func (s *Server) authenticate(user, password string) bool {
-	want, ok := s.cfg.Users[user]
-	return ok && userdb.Verify(want, password)
+	return userdb.Check(s.cfg.Users, user, password)
 }
 
 // publicIP is the address the gateway presents as its own: the configured one,

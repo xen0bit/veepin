@@ -316,8 +316,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (LoginRequ
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return LoginRequest{}, false
 	}
-	pass, ok := s.cfg.Users[req.User]
-	if !ok || !userdb.Verify(pass, req.Password) {
+	if !userdb.Check(s.cfg.Users, req.User, req.Password) {
 		s.log.Warnf("gp: login failed for %q", req.User)
 		http.Error(w, "Invalid username or password", http.StatusForbidden)
 		return LoginRequest{}, false

@@ -390,8 +390,7 @@ func (s *Server) awaitESPResponse(st *stream, sess *session, serverKeys *Keys, c
 // the stored secret may be a bcrypt verifier: this protocol receives the
 // password and compares it, so it never needs to hold one.
 func (s *Server) authenticate(user, password string) bool {
-	want, ok := s.cfg.Users[user]
-	return ok && userdb.Verify(want, password)
+	return userdb.Check(s.cfg.Users, user, password)
 }
 
 // ServeESP reads the ESP socket until Close. It blocks.

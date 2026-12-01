@@ -212,13 +212,7 @@ func (s *Server) serveAuth(conn net.Conn, br *bufio.Reader) (string, error) {
 // rather than the password -- this protocol receives the password and compares
 // it, so it never needs to hold one (see internal/userdb).
 func (s *Server) authenticate(user, pass string) bool {
-	want, ok := s.cfg.Users[user]
-	if !ok {
-		// Still compare, so a valid username is not revealed by a faster reject.
-		subtle.ConstantTimeCompare([]byte(pass), []byte(pass))
-		return false
-	}
-	return userdb.Verify(want, pass)
+	return userdb.Check(s.cfg.Users, user, pass)
 }
 
 // serveConnect answers the CONNECT request, allocating the client an address and
