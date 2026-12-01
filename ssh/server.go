@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	cryptossh "golang.org/x/crypto/ssh"
 
@@ -81,6 +82,11 @@ func (c *ServerConfig) validate() error {
 // client by the inner address the server learns from that client's traffic. It
 // owns the TUN but does not configure host networking.
 type Server struct {
+	// SessionHub makes the server a client.SessionReporter: a session opens
+	// once the tunnel's address is bound, under the identity the SSH
+	// authentication proved.
+	client.SessionHub
+
 	sshCfg  *cryptossh.ServerConfig
 	pool    *dataplane.AddrPool
 	gateway net.IP
@@ -244,15 +250,16 @@ func (s *Server) handleConn(nc net.Conn) {
 			return
 		}
 		go cryptossh.DiscardRequests(chReqs)
-		s.serveTunnel(ch, sshConn.RemoteAddr())
+		s.serveTunnel(ch, sshConn)
 	}
 }
 
 // serveTunnel forwards packets for one tunnel channel: it writes inbound packets
 // to the TUN and registers the client by the source address it uses so the TUN
 // loop can route replies back. It blocks until the channel closes.
-func (s *Server) serveTunnel(ch cryptossh.Channel, remote net.Addr) {
-	cl := &sshClient{ch: ch, srv: s}
+func (s *Server) serveTunnel(ch cryptossh.Channel, conn *cryptossh.ServerConn) {
+	remote := conn.RemoteAddr()
+	cl := &sshClient{ch: ch, srv: s, conn: conn}
 	defer cl.close()
 
 	for {
@@ -302,12 +309,20 @@ func (s *Server) bind(cl *sshClient, src uint32, remote net.Addr) bool {
 	s.clients[src] = cl
 	s.mu.Unlock()
 	s.logger.Printf("ssh: client %s using %s", remote, u32IP(src))
+	// The address is this connection's now, and the SSH authentication
+	// proved who holds it: the session opens.
+	user, auth, name := identityOf(cl.conn)
+	cl.session = s.OpenSession(client.SessionEvent{User: user, Auth: auth, Name: name,
+		Addrs: client.HostPrefixes(u32IP(src)), Outer: client.OuterOf(remote)})
+	conn := cl.conn
+	s.SetSessionEnder(cl.session, func() { _ = conn.Close() })
 	return true
 }
 
 // Close stops the server: the listener, the TUN, and every client channel.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
+		s.CloseAllSessions("shutdown") // before the channels close, which would say "disconnected"
 		close(s.closed)
 		if s.listener != nil {
 			s.listener.Close()
@@ -345,9 +360,11 @@ var _ client.AbandonableServer = (*Server)(nil)
 // sshClient is one accepted client's tunnel channel and learned address.
 type sshClient struct {
 	ch      cryptossh.Channel
+	conn    *cryptossh.ServerConn
 	srv     *Server
 	writeMu sync.Mutex
 	ip      uint32
+	session uint64
 	// refusedLogged keeps a client retrying a taken address from filling the
 	// log; serveTunnel is its only writer.
 	refusedLogged bool
@@ -381,6 +398,9 @@ func (c *sshClient) write(ipPacket []byte) {
 
 func (c *sshClient) close() {
 	c.ch.Close()
+	if c.session != 0 {
+		c.srv.CloseSession(c.session, "disconnected", time.Time{})
+	}
 	if c.ip != 0 {
 		c.srv.mu.Lock()
 		if c.srv.clients[c.ip] == c {
@@ -388,6 +408,24 @@ func (c *sshClient) close() {
 		}
 		c.srv.mu.Unlock()
 	}
+}
+
+// Permissions extensions carrying what authentication proved, for the
+// session.
+const (
+	extAuth = "veepin-auth"
+	extUser = "veepin-user"
+	extName = "veepin-name"
+)
+
+// identityOf is who a connection's authentication proved: the password's
+// user, or the key's fingerprint with its authorized_keys comment as a name.
+func identityOf(conn *cryptossh.ServerConn) (user, auth, name string) {
+	if conn == nil || conn.Permissions == nil {
+		return "", "", ""
+	}
+	e := conn.Permissions.Extensions
+	return e[extUser], e[extAuth], e[extName]
 }
 
 // serverSSHConfig builds the x/crypto/ssh server config: the host key and the
@@ -398,16 +436,16 @@ func serverSSHConfig(cfg *ServerConfig) (*cryptossh.ServerConfig, error) {
 		return nil, fmt.Errorf("ssh: host key: %w", err)
 	}
 
-	authorized := map[string]bool{}
+	authorized := map[string]string{} // key -> its authorized_keys comment
 	for _, line := range cfg.AuthorizedKeys {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		pub, _, _, _, perr := cryptossh.ParseAuthorizedKey([]byte(line))
+		pub, comment, _, _, perr := cryptossh.ParseAuthorizedKey([]byte(line))
 		if perr != nil {
 			return nil, fmt.Errorf("ssh: authorized key: %w", perr)
 		}
-		authorized[string(pub.Marshal())] = true
+		authorized[string(pub.Marshal())] = comment
 	}
 
 	sc := &cryptossh.ServerConfig{}
@@ -421,15 +459,18 @@ func serverSSHConfig(cfg *ServerConfig) (*cryptossh.ServerConfig, error) {
 			// password: SSH password auth carries the password itself, so the
 			// server never needs to hold one (see internal/userdb).
 			if want, ok := users[conn.User()]; ok && userdb.Verify(want, string(pass)) {
-				return &cryptossh.Permissions{}, nil
+				return &cryptossh.Permissions{Extensions: map[string]string{extAuth: "password", extUser: conn.User()}}, nil
 			}
 			return nil, fmt.Errorf("ssh: authentication failed")
 		}
 	}
 	if len(authorized) > 0 {
 		sc.PublicKeyCallback = func(_ cryptossh.ConnMetadata, key cryptossh.PublicKey) (*cryptossh.Permissions, error) {
-			if authorized[string(key.Marshal())] {
-				return &cryptossh.Permissions{}, nil
+			if comment, ok := authorized[string(key.Marshal())]; ok {
+				// The key is the identity: the user name a key holder sends
+				// is only claimed. The authorized_keys comment labels it.
+				return &cryptossh.Permissions{Extensions: map[string]string{
+					extAuth: "public-key", extUser: cryptossh.FingerprintSHA256(key), extName: comment}}, nil
 			}
 			return nil, fmt.Errorf("ssh: unauthorized key")
 		}
