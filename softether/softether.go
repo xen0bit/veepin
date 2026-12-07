@@ -15,11 +15,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xen0bit/veepin/client"
@@ -94,14 +96,28 @@ type Config struct {
 
 // Session wraps a client connection.
 type Session struct {
-	cs  *softether.ClientSession
-	tap *dataplane.TUN
+	cs  frameConn
+	tap io.ReadWriteCloser
 
 	// done is closed by Close, so the two pump goroutines stop rather than
 	// logging a read error against a device that is going away on purpose.
 	done      chan struct{}
 	closeOnce sync.Once
+
+	// drops counts inbound frames the TAP refused.
+	drops atomic.Uint64
 }
+
+// frameConn is the session's side of the TLS connection: what pump and Close
+// need of a *softether.ClientSession, so a test can stand in for it.
+type frameConn interface {
+	ReadFrame() ([]byte, error)
+	WriteFrame([]byte) error
+	Close() error
+}
+
+// Drops reports how many inbound frames the TAP refused.
+func (s *Session) Drops() uint64 { return s.drops.Load() }
 
 // pump moves Ethernet frames between the TAP and the TLS session, in both
 // directions, for the tunnel's lifetime.
@@ -150,9 +166,18 @@ func (s *Session) pump() {
 			if len(frame) == 0 {
 				continue
 			}
+			// A frame the TAP will not take is a dropped frame, not a dead
+			// tunnel. Dial configures nothing on the host, so the TAP exists
+			// but is still down until the caller brings it up, and Linux
+			// answers a write to a down TAP with EIO. The server floods the
+			// segment's broadcasts to every port, so a frame arriving in that
+			// window is routine: ending the session over it is what made the
+			// interop cells' tap0 vanish just after "tunnel up". AnyConnect's
+			// client learned the same lesson (internal/anyconnect, noteDrop).
+			// A carrier that fails still ends the session, through ReadFrame.
 			if _, err := s.tap.Write(frame); err != nil {
-				s.stop()
-				return
+				s.drops.Add(1)
+				continue
 			}
 		}
 	}()
