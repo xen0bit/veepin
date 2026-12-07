@@ -300,11 +300,12 @@ jobs:
           ./internal/capture FuzzReadPCAP
           ./internal/wireguard FuzzDeobfuscate
           ./internal/wireguard FuzzObfuscateRoundTrip
+          ./internal/certrevoke FuzzParse
           TARGETS
 
           # Guard against the truncation described above, and against a target
           # being added to the list without the loop reaching it.
-          expected=75
+          expected=76
           if [ "$ran" -ne "$expected" ]; then
             echo "::error::ran $ran fuzz targets, expected $expected -- the target list was truncated"
             exit 1
