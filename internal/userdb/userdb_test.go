@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 // The format is username:secret, and the secret is everything after the first
@@ -215,5 +218,30 @@ func TestLoadReportsAMissingFileByName(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "absent") {
 		t.Errorf("error does not name the file: %v", err)
+	}
+}
+
+// An unknown user costs the same bcrypt verification a known one does, so a
+// refusal doesn't say which names exist; the dummy is at the default cost.
+func TestCheckSpendsAVerificationOnUnknownUsers(t *testing.T) {
+	h, err := Hash("right")
+	if err != nil {
+		t.Fatal(err)
+	}
+	users := map[string]string{"carol": h, "dave": "plain"}
+	if !Check(users, "carol", "right") || !Check(users, "dave", "plain") || Check(users, "carol", "wrong") || Check(users, "mallory", "right") {
+		t.Fatal("Check answers wrongly")
+	}
+	if c, err := bcrypt.Cost([]byte(dummyVerifier)); err != nil || c != bcrypt.DefaultCost {
+		t.Fatalf("the dummy verifier's cost: %d, %v", c, err)
+	}
+	timeOf := func(user string) time.Duration {
+		start := time.Now()
+		Check(users, user, "wrong")
+		return time.Since(start)
+	}
+	known, unknown := timeOf("carol"), timeOf("mallory")
+	if unknown < known/4 {
+		t.Errorf("an unknown user took %v, a known one %v: the difference says who exists", unknown, known)
 	}
 }

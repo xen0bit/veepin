@@ -105,7 +105,6 @@ func TestNewServerValidation(t *testing.T) {
 		{"v6 in the v4 field", func(c *ServerConfig) { c.Address = "fd00::1/64" }, OptServerAddress6},
 		{"bad address6", func(c *ServerConfig) { c.Address6 = "not-a-cidr" }, OptServerAddress6},
 		{"v4 in the v6 field", func(c *ServerConfig) { c.Address6 = "10.0.0.1/24" }, OptServerAddress6},
-		{"no peers", func(c *ServerConfig) { c.Peers = nil }, "peer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := valid
@@ -118,6 +117,16 @@ func TestNewServerValidation(t *testing.T) {
 				t.Errorf("%s: error %q does not mention %q", tc.name, err, tc.want)
 			}
 		})
+	}
+}
+
+// A server with no peers yet accepts nobody, and isn't a configuration
+// error: a managed listener starts before its first peer is made. Without
+// privileges it gets as far as the TUN device.
+func TestNewServerTakesNoPeersYet(t *testing.T) {
+	_, err := NewServer(ServerConfig{PrivateKey: b64Key(1), ListenPort: 51820, Address: "10.10.0.1/24"})
+	if err != nil && strings.Contains(err.Error(), "peer") {
+		t.Fatalf("no peers refused: %v", err)
 	}
 }
 

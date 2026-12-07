@@ -4,6 +4,7 @@ package dataplane
 
 import (
 	"fmt"
+	"net"
 	"os/exec"
 	"strings"
 )
@@ -103,10 +104,21 @@ func (r *ClientRouter) Apply() error {
 		r.installed = true
 	}
 
-	// Host route to the server through the physical gateway, so encapsulated
-	// packets are not themselves routed into the tunnel.
+	// Host route to the server the way it is reached now, so encapsulated
+	// packets are not themselves routed into the tunnel: the kernel's own
+	// path to it (`route get`), not the default gateway, which strands a
+	// server on a directly attached network, or behind a more specific
+	// route, after the handshake.
 	if r.cfg.ServerIP != nil && gwIP != "" {
-		if err := run(routeCmd(r.serverV6, "add", "-host", r.cfg.ServerIP.String(), gwIP)); err != nil {
+		add := routeCmd(r.serverV6, "add", "-host", r.cfg.ServerIP.String(), gwIP)
+		if via, dev, err := routeTo(r.cfg.ServerIP, r.serverV6); err == nil {
+			if via != "" {
+				add = routeCmd(r.serverV6, "add", "-host", r.cfg.ServerIP.String(), via)
+			} else {
+				add = routeCmd(r.serverV6, "add", "-host", r.cfg.ServerIP.String(), "-interface", dev)
+			}
+		}
+		if err := run(add); err != nil {
 			if !alreadyExists(err) {
 				return err
 			}
@@ -270,6 +282,20 @@ func routeCmd(v6 bool, args ...string) []string {
 func alreadyExists(err error) bool {
 	return strings.Contains(err.Error(), "File exists") ||
 		strings.Contains(err.Error(), "already in table")
+}
+
+// routeTo is the kernel's current path to ip: its next hop ("" when on-link)
+// and interface.
+func routeTo(ip net.IP, v6 bool) (via, dev string, err error) {
+	args := []string{"-n", "get"}
+	if v6 {
+		args = append(args, "-inet6")
+	}
+	out, err := exec.Command("route", append(args, ip.String())...).CombinedOutput()
+	if err != nil {
+		return "", "", fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return parseDarwinRouteGet(string(out))
 }
 
 // defaultRoute returns the current default gateway and device for a family, by

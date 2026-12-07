@@ -33,7 +33,11 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.27"
+          # Pinned to a patch release, as ci.yml's govulncheck job is: "1.27"
+          # resolves against setup-go's manifest, which lags go.dev, and what
+          # this builds ships with the standard library it was built against.
+          # Keep every go-version in this file on the same patch release.
+          go-version: "1.27.4"
           cache: true
 
       - name: Run tests
@@ -94,7 +98,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.27"
+          go-version: "1.27.4"
           cache: true
           cache-dependency-path: nm/go.sum
 
@@ -209,7 +213,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.27"
+          go-version: "1.27.4"
           cache: false # actions/cache needs zstd, absent in the container
 
       - name: Build packages (.deb/.rpm)

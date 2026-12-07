@@ -18,7 +18,9 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
+	"github.com/xen0bit/veepin/client"
 	"github.com/xen0bit/veepin/dataplane"
 	"github.com/xen0bit/veepin/internal/ikev2/esp"
 	"github.com/xen0bit/veepin/internal/userdb"
@@ -58,9 +60,13 @@ type ServerConfig struct {
 	ESPPort int
 
 	// Shape is the per-flow downstream shaping budget in bytes; 0 disables it.
-	Shape  int
-	MTU    int
-	Logger *vlog.Logger
+	Shape int
+	MTU   int
+	// Sessions, if set, hears of each session: one user, proved by password,
+	// holding one address from the end of its configuration until its
+	// connection goes.
+	Sessions *client.SessionHub
+	Logger   *vlog.Logger
 }
 
 // clientLink is how the TUN loop reaches one client, whichever data path it
@@ -116,6 +122,11 @@ type session struct {
 	link    *link
 	esp     *espPeer
 	release sync.Once
+	// hubID is the session's client.SessionHub ID, and released whether
+	// release has run; both under Server.mu, so a session that ends while its
+	// configuration is still being sent is not left open.
+	hubID    uint64
+	released bool
 }
 
 // Server is a running gateway.
@@ -261,6 +272,12 @@ func (s *Server) serveConn(conn net.Conn) {
 
 	s.mu.Lock()
 	s.sessions[addr] = sess
+	if s.cfg.Sessions != nil && !sess.released {
+		sess.hubID = s.cfg.Sessions.OpenSession(client.SessionEvent{
+			User: info.User, Auth: "password", Addrs: []netip.Prefix{netip.PrefixFrom(addr, 32)}, Outer: client.OuterOf(conn.RemoteAddr()),
+		})
+		s.cfg.Sessions.SetSessionEnder(sess.hubID, func() { _ = conn.Close() })
+	}
 	s.mu.Unlock()
 	s.logger.Printf("pulse: %s authenticated as %q, assigned %s", conn.RemoteAddr(), info.User, inner)
 
@@ -373,8 +390,7 @@ func (s *Server) awaitESPResponse(st *stream, sess *session, serverKeys *Keys, c
 // the stored secret may be a bcrypt verifier: this protocol receives the
 // password and compares it, so it never needs to hold one.
 func (s *Server) authenticate(user, password string) bool {
-	want, ok := s.cfg.Users[user]
-	return ok && userdb.Verify(want, password)
+	return userdb.Check(s.cfg.Users, user, password)
 }
 
 // ServeESP reads the ESP socket until Close. It blocks.
@@ -492,7 +508,13 @@ func destOf(pkt []byte) (netip.Addr, bool) {
 func (s *Server) release(sess *session) {
 	sess.release.Do(func() {
 		s.mu.Lock()
-		delete(s.sessions, sess.inner)
+		sess.released = true
+		if sess.hubID != 0 {
+			s.cfg.Sessions.CloseSession(sess.hubID, "disconnected", time.Time{})
+		}
+		if s.sessions[sess.inner] == sess {
+			delete(s.sessions, sess.inner)
+		}
 		if sess.esp != nil {
 			for spi, p := range s.bySPI {
 				if p == sess.esp {

@@ -33,6 +33,12 @@ type ServerConfig struct {
 	Shape  int
 	MTU    int
 	Logger *vlog.Logger
+
+	// OpenSession and CloseSession report a session: open once PPP proved the
+	// user and brought the network up with their address, and close, with
+	// open's ID, when it ends. Either may be nil.
+	OpenSession  func(user string, ip net.IP, outer *net.UDPAddr, end func()) uint64
+	CloseSession func(id uint64)
 }
 
 // defaultShapeMTU is the inner size shaping pads towards when ServerConfig.MTU
@@ -207,6 +213,9 @@ func (s *Server) dispatchIKE(msg []byte, addr *net.UDPAddr, natt bool) {
 	// redirect the tunnel.
 	if p.ike.HandleInbound(msg) {
 		p.noteIKEAddr(addr, natt)
+		if p.ike.Deleted() {
+			s.removePeer(p, errors.New("l2tp: the client deleted the IKE SA"))
+		}
 	}
 }
 
@@ -318,6 +327,9 @@ func (s *Server) removePeer(p *serverPeer, err error) {
 	}
 	s.mu.Unlock()
 
+	if id := p.sessionID.Load(); id != 0 && s.cfg.CloseSession != nil {
+		s.cfg.CloseSession(id)
+	}
 	if p.innerIP != nil {
 		s.pool.Release(p.innerIP)
 	}
@@ -385,6 +397,11 @@ type serverPeer struct {
 	// group PSK that got the peer this far authenticates no user.
 	up     atomic.Bool
 	inner4 netip.Addr
+
+	// user is who PPP authenticated, and sessionID what OpenSession returned
+	// once the network came up for them.
+	user      atomic.Pointer[string]
+	sessionID atomic.Uint64
 }
 
 // noteIKEAddr records where a peer's IKE now comes from. After the float that is
@@ -525,7 +542,7 @@ func (p *serverPeer) Closed(err error) { p.srv.removePeer(p, err) }
 // serverPPP adapts serverPeer to ppp.ServerHandler.
 type serverPPP struct{ p *serverPeer }
 
-func (h serverPPP) Authenticated(u, pw string, nt [mschap.NTResponseLen]byte) {}
+func (h serverPPP) Authenticated(u, pw string, nt [mschap.NTResponseLen]byte) { h.p.user.Store(&u) }
 func (h serverPPP) NetworkUp() {
 	h.p.mu.Lock()
 	ip := h.p.innerIP
@@ -535,6 +552,16 @@ func (h serverPPP) NetworkUp() {
 	// authenticated.
 	h.p.srv.mapIP(ip, h.p)
 	h.p.srv.logger.Printf("l2tp: PPP up for %s", h.p.addr)
+	if u := h.p.user.Load(); u != nil && h.p.srv.cfg.OpenSession != nil {
+		// MS-CHAPv2 proved the user before IPCP could open.
+		h.p.mu.Lock()
+		outer := h.p.nattAddr
+		h.p.mu.Unlock()
+		p := h.p
+		p.sessionID.Store(p.srv.cfg.OpenSession(*u, ip, outer, func() {
+			p.srv.removePeer(p, errors.New("l2tp: ended from outside"))
+		}))
+	}
 }
 func (h serverPPP) Closed(err error) { h.p.srv.removePeer(h.p, err) }
 

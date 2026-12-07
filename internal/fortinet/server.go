@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xen0bit/veepin/client"
 	"github.com/xen0bit/veepin/dataplane"
 	"github.com/xen0bit/veepin/internal/mschap"
 	"github.com/xen0bit/veepin/internal/otp"
@@ -33,6 +34,9 @@ import (
 
 // ServerConfig configures a Fortinet SSL VPN server.
 type ServerConfig struct {
+	// Sessions, if set, is told when each authenticated user takes and gives
+	// back an address (client.SessionReporter, through the facade).
+	Sessions *client.SessionHub
 	// Users maps a username to its password. A user absent here is rejected.
 	Users map[string]string
 	// Pool allocates client addresses.
@@ -88,6 +92,8 @@ type Server struct {
 	dtls       *udpmux.Mux                // the UDP data channel, once ServeDTLS runs
 	pending2FA map[string]*challengeState // reqid -> a login awaiting its second factor
 	pending    map[string]net.IP          // cookie -> assigned address, between login and tunnel
+	ended      map[string]struct{}        // cookies of logins ended from outside (endLogin)
+	sessionOf  map[netip.Addr]uint64      // assigned address -> its client.SessionHub session
 	links      map[netip.Addr]*pppLink    // assigned address -> active tunnel
 	byCookie   map[string]*pppLink        // cookie -> active tunnel, so a later DTLS
 	//                                 session can attach to the link it belongs to
@@ -128,6 +134,8 @@ func NewServer(cfg ServerConfig, tun io.ReadWriteCloser) (*Server, error) {
 		log:        logger,
 		shaper:     shaper,
 		pending:    map[string]net.IP{},
+		ended:      map[string]struct{}{},
+		sessionOf:  map[netip.Addr]uint64{},
 		pending2FA: map[string]*challengeState{},
 		lastTOTP:   map[string]uint64{},
 		links:      map[netip.Addr]*pppLink{},
@@ -188,8 +196,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	pass, ok := s.cfg.Users[req.Username]
-	if !ok || !userdb.Verify(pass, req.Password) {
+	if !userdb.Check(s.cfg.Users, req.Username, req.Password) {
 		s.log.Warnf("fortinet: login failed for %q", req.Username)
 		// FortiOS answers a bad login with ret=1 on a permit-all portal or an
 		// error page otherwise; a plain 403 is unambiguous and is what a client
@@ -206,7 +213,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.grantSession(w, r, req.Username)
+	s.grantSession(w, r, req.Username, "password")
 }
 
 // issueChallenge answers a correct password with a second-factor prompt.
@@ -279,7 +286,7 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request, body st
 		return
 	}
 	s.log.Printf("fortinet: %q passed its second factor", state.username)
-	s.grantSession(w, r, state.username)
+	s.grantSession(w, r, state.username, "password+totp")
 }
 
 // expireChallengesLocked drops challenges nobody answered. The caller holds mu.
@@ -294,7 +301,7 @@ func (s *Server) expireChallengesLocked() {
 
 // grantSession completes a login: it takes admission, reserves an address, and
 // hands back the cookie that authorises the tunnel.
-func (s *Server) grantSession(w http.ResponseWriter, r *http.Request, username string) {
+func (s *Server) grantSession(w http.ResponseWriter, r *http.Request, username, auth string) {
 	if s.gate.Admit(remoteAddr(r)) != dataplane.Admitted {
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
@@ -307,8 +314,25 @@ func (s *Server) grantSession(w http.ResponseWriter, r *http.Request, username s
 	}
 
 	cookie := newCookie()
+	// The login proved the user (and the second factor, when there is one):
+	// the address is theirs until releaseAddr gives it back.
+	var sessionID uint64
+	if s.cfg.Sessions != nil {
+		outer, _ := netip.ParseAddrPort(r.RemoteAddr)
+		sessionID = s.cfg.Sessions.OpenSession(client.SessionEvent{
+			User: username, Auth: auth, Addrs: client.HostPrefixes(addr), Outer: outer,
+		})
+	}
+	if sessionID != 0 {
+		s.cfg.Sessions.SetSessionEnder(sessionID, func() { s.endLogin(cookie, addr) })
+	}
 	s.mu.Lock()
 	s.pending[cookie] = addr
+	if sessionID != 0 {
+		if a, ok := netip.AddrFromSlice(addr.To4()); ok {
+			s.sessionOf[a] = sessionID
+		}
+	}
 	s.mu.Unlock()
 
 	http.SetCookie(w, &http.Cookie{Name: CookieName, Value: cookie, Path: "/"})
@@ -396,7 +420,12 @@ func (s *Server) runServerLink(conn net.Conn, reader io.Reader, addr net.IP, dat
 	if cookie != "" {
 		s.byCookie[cookie] = link
 	}
+	_, ended := s.ended[cookie]
 	s.mu.Unlock()
+	if ended {
+		// Ended between its login and this tunnel (endLogin).
+		_ = conn.Close()
+	}
 	carrier := "TLS"
 	if datagram {
 		carrier = "DTLS"
@@ -414,8 +443,9 @@ func (s *Server) runServerLink(conn net.Conn, reader io.Reader, addr net.IP, dat
 	if s.byCookie[cookie] == link {
 		delete(s.byCookie, cookie)
 	}
+	delete(s.ended, cookie)
 	s.mu.Unlock()
-	s.cfg.Pool.Release(addr)
+	s.releaseAddr(addr)
 	s.log.Printf("fortinet: tunnel for %s (%s) closed", addr, carrier)
 }
 
@@ -484,6 +514,25 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// endLogin ends a login from outside: its tunnel, if it has one, whose end
+// releases the address; else the address it holds. Its cookie opens nothing
+// after.
+func (s *Server) endLogin(cookie string, addr net.IP) {
+	s.mu.Lock()
+	_, pending := s.pending[cookie]
+	delete(s.pending, cookie)
+	link := s.byCookie[cookie]
+	s.ended[cookie] = struct{}{}
+	s.mu.Unlock()
+	switch {
+	case link != nil:
+		_ = link.conn.Close()
+	case pending:
+		s.gate.Done()
+		s.releaseAddr(addr)
+	}
+}
+
 func (s *Server) cookieAddr(r *http.Request) (net.IP, bool) {
 	cookie := cookieValueFrom(r)
 	if cookie == "" {
@@ -531,4 +580,20 @@ func destAddr(pkt []byte) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return netip.AddrFrom4([4]byte{pkt[16], pkt[17], pkt[18], pkt[19]}), true
+}
+
+// releaseAddr returns addr to the pool and ends the session that held it.
+func (s *Server) releaseAddr(addr net.IP) {
+	s.cfg.Pool.Release(addr)
+	a, ok := netip.AddrFromSlice(addr.To4())
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	id := s.sessionOf[a]
+	delete(s.sessionOf, a)
+	s.mu.Unlock()
+	if id != 0 && s.cfg.Sessions != nil {
+		s.cfg.Sessions.CloseSession(id, "disconnected", time.Time{})
+	}
 }

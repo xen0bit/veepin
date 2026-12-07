@@ -1,5 +1,10 @@
 package softether
 
+import (
+	"encoding/binary"
+	"net/netip"
+)
+
 // The server's own attachment to the switch.
 //
 // Until this existed, `softether serve` opened a TAP, reported its name, closed
@@ -108,4 +113,38 @@ func (s *Server) deliver(dests []PortID, frame []byte, from PortID) {
 			s.logf("softether: forward to port %d: %v", p, err)
 		}
 	}
+}
+
+// SetLocalMAC names the server's own interface's MAC address, so a client's
+// ARP for an address beyond the segment is answered with it (proxyARP).
+func (s *Server) SetLocalMAC(mac MACAddr) {
+	s.localMu.Lock()
+	s.localMAC, s.hasLocalMAC = mac, true
+	s.localMu.Unlock()
+}
+
+// proxyARP answers a client's ARP request for an address outside the
+// gateway's /24 with the server's own interface, which routes it: the segment
+// is the client's only link, and its routes to what lies beyond name the
+// interface, not a next hop. Within the /24 the bridge does the asking, as a
+// switch would. ok is false for anything else.
+func (s *Server) proxyARP(frame []byte) ([]byte, bool) {
+	if len(frame) < 42 || binary.BigEndian.Uint16(frame[12:14]) != EtherTypeARP {
+		return nil, false
+	}
+	gw := s.gatewayIP.To4()
+	if gw == nil {
+		return nil, false
+	}
+	target := frame[38:42]
+	if target[0] == gw[0] && target[1] == gw[1] && target[2] == gw[2] {
+		return nil, false
+	}
+	s.localMu.RLock()
+	mac, ok := s.localMAC, s.hasLocalMAC
+	s.localMu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	return arpReply(frame, mac, netip.AddrFrom4([4]byte(target)))
 }

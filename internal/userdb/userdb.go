@@ -95,6 +95,24 @@ func Verify(stored, offered string) bool {
 	return subtle.ConstantTimeCompare([]byte(stored), []byte(offered)) == 1
 }
 
+// dummyVerifier is a bcrypt verifier for a password nobody has, at the
+// default cost: Check spends a verification on it for a user that doesn't
+// exist, so a refusal takes as long either way.
+const dummyVerifier = "$2a$10$TTeXPnFTxCEME3l/HTu3u.KideyJ5l9gR.ecg6lK1S0nkEt.vdlx2"
+
+// Check reports whether users holds user with secret offered. A user that
+// doesn't exist costs a bcrypt verification all the same: a server that
+// answered at once for an unknown name and after a bcrypt for a known one
+// would tell anyone who asks which names exist.
+func Check(users map[string]string, user, offered string) bool {
+	stored, ok := users[user]
+	if !ok {
+		_ = bcrypt.CompareHashAndPassword([]byte(dummyVerifier), []byte(offered))
+		return false
+	}
+	return Verify(stored, offered)
+}
+
 // Hash returns a bcrypt verifier for password, at the library's default cost.
 //
 // bcrypt ignores everything past the 72nd byte of its input, so a longer

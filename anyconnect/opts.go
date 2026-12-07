@@ -10,6 +10,7 @@ func init() {
 		{Key: OptPort, Kind: client.OptInt, Default: "443", Help: "server HTTPS port (default 443)"},
 		{Key: OptUser, Kind: client.OptStr, Required: true, Help: "username"},
 		{Key: OptPassword, Flag: "pass", Kind: client.OptStr, Secret: true, Required: true, Help: "password"},
+		{Key: OptCA, Kind: client.OptFilePath, Help: "PEM bundle to verify the server against (default: the system's roots)"},
 		{Key: OptInsecure, Kind: client.OptBool, Help: "skip TLS certificate verification (self-signed servers)"},
 		{Key: OptNoDTLS, Kind: client.OptBool, Help: "keep the data channel on TLS instead of DTLS/UDP"},
 		client.TUNOpt(OptTUNName),

@@ -121,6 +121,10 @@ type Server struct {
 	udpConn *net.UDPConn
 	started bool
 	closed  bool
+
+	// SessionHub makes the server a client.SessionReporter: a session is one
+	// user, proved by password, holding one address for its connection.
+	*client.SessionHub
 }
 
 // NewServer validates the configuration, loads the keypair, allocates the pool
@@ -169,7 +173,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		routes = append(routes, ipulse.Route{Net: n})
 	}
 
+	sessions := &client.SessionHub{}
 	engine, err := ipulse.NewServer(ipulse.ServerConfig{
+		Sessions: sessions,
 		Users:    cfg.Users,
 		Pool:     pool,
 		ServerIP: gateway,
@@ -196,12 +202,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	return &Server{
-		cfg:     cfg,
-		tlsCfg:  tlsCfg,
-		pool:    pool,
-		gateway: gateway,
-		tun:     tun,
-		engine:  engine,
+		SessionHub: sessions,
+		cfg:        cfg,
+		tlsCfg:     tlsCfg,
+		pool:       pool,
+		gateway:    gateway,
+		tun:        tun,
+		engine:     engine,
 	}, nil
 }
 
@@ -227,7 +234,7 @@ func (s *Server) ListenAndServe() error {
 	if listenIP == "" {
 		listenIP = "0.0.0.0"
 	}
-	ln, err := tls.Listen("tcp", net.JoinHostPort(listenIP, strconv.Itoa(port)), s.tlsCfg)
+	ln, err := client.ListenTLS(net.JoinHostPort(listenIP, strconv.Itoa(port)), s.tlsCfg)
 	if err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("pulse: listen: %w", err)
@@ -273,6 +280,7 @@ func (s *Server) Close() error {
 	s.closed = true
 	s.mu.Unlock()
 
+	s.CloseAllSessions("shutdown") // before the engine's teardown, which would say "disconnected"
 	err := s.engine.Close()
 	_ = s.tun.Close()
 	return err
@@ -295,6 +303,9 @@ func (s *Server) Abandon() { s.tun.Close() }
 // re-signatured Abandon compiles fine and the assertion silently starts failing,
 // which reads as the leak coming back.
 var _ client.AbandonableServer = (*Server)(nil)
+
+// Server implements client.SessionReporter, found the same way.
+var _ client.SessionReporter = (*Server)(nil)
 
 // TUNName is the interface the gateway is bound to.
 func (s *Server) TUNName() string {

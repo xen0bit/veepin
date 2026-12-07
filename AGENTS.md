@@ -301,10 +301,15 @@ The code reads like prose and the comments carry the reasoning. Match it.
 
 Re-run these; don't "fix" them.
 
+- The two third-party `pq-openvpn` cells skip while the reference image's
+  OpenVPN is Debian's 2.6.14-1+deb13u3, which can't sign with an ML-DSA key in
+  either role (`openVPNWithoutMLDSASigning` in `tests/interop`). That's not a
+  flake but a peer that regressed; the cells run again by themselves when the
+  image installs another build.
+
 - `AllocsPerRun` assertions in the "Test (no race, for allocation assertions)" step.
 - `fuzz (smoke)` reporting "context deadline exceeded" — that is a timeout, not
   a crash.
-- `internal/ikev2/ike` — "ESP packet never reached the server TUN".
 - The release workflow's `nm-packages` job dying on an Ubuntu mirror sync.
 - `compose up: signal: killed` in an interop shard, with the last line of output
   a container *Starting* and never *Started*. That is the Docker daemon taking

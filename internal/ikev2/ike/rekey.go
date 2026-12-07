@@ -243,6 +243,7 @@ func (c *Client) RekeyIKE(ctx context.Context) error {
 	c.dh = dh
 	c.ni, c.nr = ni, nr
 	c.sendMsgID = 0
+	c.peerMsgID, c.peerResp = 0, nil
 	c.mu.Unlock()
 	return nil
 }

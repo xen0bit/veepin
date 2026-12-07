@@ -2,7 +2,6 @@ package wireguard
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -272,13 +271,15 @@ func ServerConfigFromFile(cfg *Config) (ServerConfig, error) {
 // do that itself. The engine is internal/wireguard's; this is its public name.
 type Server struct{ *iwg.Server }
 
-// Server implements client.AbandonableServer and client.DualStackServer, both
-// discovered by type assertion at their one call site, so a method lost in the
-// embedding would compile fine and silently stop being found. Asserted here on
+// Server implements client.AbandonableServer, client.DualStackServer and
+// client.SessionReporter, all discovered by type assertion at their one call
+// site, so a method lost in the embedding would compile fine and silently stop
+// being found. Asserted here on
 // the type the registry hands out, which is the one that matters.
 var (
 	_ client.AbandonableServer = (*Server)(nil)
 	_ client.DualStackServer   = (*Server)(nil)
+	_ client.SessionReporter   = (*Server)(nil)
 )
 
 // NewServer builds a server from cfg: it decodes keys, parses the address and
@@ -311,9 +312,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			return nil, fmt.Errorf("wireguard: %s: %w", OptServerAddress6, err)
 		}
 	}
-	if len(cfg.Peers) == 0 {
-		return nil, errors.New("wireguard: a server needs at least one peer")
-	}
+	// No peers is a server that accepts nobody yet, not a mistake: a managed
+	// listener (netgraph's edge) starts before its first peer is made, and
+	// gets each with its next configuration.
 	peers, err := resolvePeers(cfg.Peers)
 	if err != nil {
 		return nil, fmt.Errorf("wireguard: %w", err)

@@ -13,17 +13,22 @@ package softether
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/xen0bit/veepin/client"
 	"github.com/xen0bit/veepin/dataplane"
 	"github.com/xen0bit/veepin/internal/pqpolicy"
 	"github.com/xen0bit/veepin/internal/softether"
+	"github.com/xen0bit/veepin/internal/userdb"
 	"github.com/xen0bit/veepin/internal/vlog"
 )
 
@@ -36,6 +41,7 @@ const (
 	OptHub      = "hub"
 	OptTUN      = "tun"
 	OptInsecure = "insecure"
+	OptCA       = "ca"    // PEM bundle to verify the gateway against
 	OptShape    = "shape" // per-flow upstream shaping budget in bytes (0 = off)
 )
 
@@ -53,6 +59,7 @@ const (
 	OptServerPool   = "pool"
 	OptServerUser   = "user"
 	OptServerPass   = "pass"
+	OptServerUsers  = "users-file"
 	OptServerTUN    = "tun"
 	OptServerShape  = "shape" // per-flow downstream shaping budget in bytes (0 = off)
 )
@@ -70,6 +77,8 @@ type Config struct {
 	// the self-signed certificates SoftEther ships with by default, and a
 	// downgrade to unauthenticated transport wherever it is set.
 	InsecureSkipVerify bool
+	// RootCAs verifies the gateway instead of the system's roots, when set.
+	RootCAs *x509.CertPool
 
 	// Shape pads the first N bytes of each inner flow out towards the frame
 	// MTU, so the size pattern of an inner handshake does not survive
@@ -87,14 +96,28 @@ type Config struct {
 
 // Session wraps a client connection.
 type Session struct {
-	cs  *softether.ClientSession
-	tap *dataplane.TUN
+	cs  frameConn
+	tap io.ReadWriteCloser
 
 	// done is closed by Close, so the two pump goroutines stop rather than
 	// logging a read error against a device that is going away on purpose.
 	done      chan struct{}
 	closeOnce sync.Once
+
+	// drops counts inbound frames the TAP refused.
+	drops atomic.Uint64
 }
+
+// frameConn is the session's side of the TLS connection: what pump and Close
+// need of a *softether.ClientSession, so a test can stand in for it.
+type frameConn interface {
+	ReadFrame() ([]byte, error)
+	WriteFrame([]byte) error
+	Close() error
+}
+
+// Drops reports how many inbound frames the TAP refused.
+func (s *Session) Drops() uint64 { return s.drops.Load() }
 
 // pump moves Ethernet frames between the TAP and the TLS session, in both
 // directions, for the tunnel's lifetime.
@@ -143,9 +166,18 @@ func (s *Session) pump() {
 			if len(frame) == 0 {
 				continue
 			}
+			// A frame the TAP will not take is a dropped frame, not a dead
+			// tunnel. Dial configures nothing on the host, so the TAP exists
+			// but is still down until the caller brings it up, and Linux
+			// answers a write to a down TAP with EIO. The server floods the
+			// segment's broadcasts to every port, so a frame arriving in that
+			// window is routine: ending the session over it is what made the
+			// interop cells' tap0 vanish just after "tunnel up". AnyConnect's
+			// client learned the same lesson (internal/anyconnect, noteDrop).
+			// A carrier that fails still ends the session, through ReadFrame.
 			if _, err := s.tap.Write(frame); err != nil {
-				s.stop()
-				return
+				s.drops.Add(1)
+				continue
 			}
 		}
 	}()
@@ -174,7 +206,7 @@ func Dial(ctx context.Context, cfg Config) (*Session, client.Result, error) {
 	// Verify the gateway's certificate by default. SoftEther deployments often
 	// use a self-signed certificate, so InsecureSkipVerify has to be reachable —
 	// but it is opt-in and named, not the silent default it was.
-	tlsCfg := &tls.Config{ServerName: cfg.Server, InsecureSkipVerify: cfg.InsecureSkipVerify} //nolint:gosec // gated on an explicit opt-in
+	tlsCfg := &tls.Config{ServerName: cfg.Server, InsecureSkipVerify: cfg.InsecureSkipVerify, RootCAs: cfg.RootCAs} //nolint:gosec // gated on an explicit opt-in
 	if cfg.PostQuantumOnly {
 		pqpolicy.HardenTLS(tlsCfg)
 	}
@@ -205,11 +237,17 @@ func Dial(ctx context.Context, cfg Config) (*Session, client.Result, error) {
 
 	sess := &Session{cs: cs, tap: tap, done: make(chan struct{})}
 	sess.pump()
-	return sess, client.Result{
+	res := client.Result{
 		TUNName: tap.Name(),
 		Layer2:  true,
 		MTU:     1500,
-	}, nil
+	}
+	// A veepin server names the address it gave the session; a real one
+	// leaves it to DHCP inside the segment.
+	if ip := cs.AssignedIP().To4(); ip != nil {
+		res.AssignedIP, res.Netmask = ip, net.IPv4(255, 255, 255, 0)
+	}
+	return sess, res, nil
 }
 
 // Wait blocks until the tunnel ends: either the caller cancels, or a pump
@@ -251,6 +289,17 @@ func parseOptions(opts map[string]string) (client.Dialer, error) {
 	cfg.Hub = opts[OptHub]
 	cfg.TUNName = opts[OptTUN]
 	cfg.InsecureSkipVerify = opts[OptInsecure] == "true"
+	if path := opts[OptCA]; path != "" {
+		pem, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("softether: reading CA %q: %w", path, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("softether: CA %q contains no certificates", path)
+		}
+		cfg.RootCAs = pool
+	}
 	cfg.PostQuantumOnly = pqpolicy.Requested(opts)
 	if v := opts[OptShape]; v != "" {
 		n, err := strconv.Atoi(v)
@@ -275,6 +324,10 @@ func init() {
 
 // Server is a SoftEther VPN server.
 type Server struct {
+	// SessionHub makes the server a client.SessionReporter: a session opens
+	// once a login proved its password, with the address it was given.
+	client.SessionHub
+
 	tap        *dataplane.TUN
 	server     *softether.Server
 	ln         net.Listener
@@ -295,6 +348,9 @@ type Server struct {
 //
 // The read loop runs until the TAP is closed, which Close does.
 func (s *Server) pumpTAP() {
+	if ifc, err := net.InterfaceByName(s.tap.Name()); err == nil && len(ifc.HardwareAddr) == 6 {
+		s.server.SetLocalMAC(softether.MACAddr(ifc.HardwareAddr))
+	}
 	s.server.AttachLocal(func(frame []byte) error {
 		_, err := s.tap.Write(frame)
 		return err
@@ -317,13 +373,16 @@ func (s *Server) pumpTAP() {
 
 // ServerConfig configures the SoftEther VPN server.
 type ServerConfig struct {
-	Listen  string // local IP to bind (default 0.0.0.0)
-	Port    int    // TLS port (default 443)
-	Cert    string // path to TLS cert PEM
-	Key     string // path to TLS key PEM
-	Pool    string // address pool CIDR
-	User    string // username (required)
-	Pass    string // password (required)
+	Listen string // local IP to bind (default 0.0.0.0)
+	Port   int    // TLS port (default 443)
+	Cert   string // path to TLS cert PEM
+	Key    string // path to TLS key PEM
+	Pool   string // address pool CIDR
+	User   string // username (this or Users is required)
+	Pass   string // password
+	// Users is a users file (internal/userdb), in plaintext: SoftEther's
+	// challenge is computed from the password, so a hash can't answer it.
+	Users   string
 	TUNName string // TAP interface name
 	// Shape pads the first N bytes of each inner flow out towards the frame
 	// MTU. 0 is off, which is the default.
@@ -340,11 +399,15 @@ type ServerConfig struct {
 
 // NewServer creates a SoftEther VPN server.
 func NewServer(cfg ServerConfig) (*Server, error) {
-	if cfg.User == "" {
-		return nil, fmt.Errorf("softether: server user is required")
+	if cfg.User == "" && cfg.Users == "" {
+		return nil, fmt.Errorf("softether: server user or users-file is required")
 	}
-	if cfg.Pass == "" {
+	if cfg.User != "" && cfg.Pass == "" {
 		return nil, fmt.Errorf("softether: server pass is required")
+	}
+	users, err := userdb.Resolve(userdb.NeedsPlaintext, cfg.Users, cfg.User, cfg.Pass)
+	if err != nil {
+		return nil, fmt.Errorf("softether: %w", err)
 	}
 	if cfg.Cert == "" || cfg.Key == "" {
 		return nil, fmt.Errorf("softether: cert and key are required")
@@ -372,13 +435,19 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	gatewayIP := net.ParseIP("10.70.0.1")
 
 	srv := softether.NewServer(tlsCfg, bridge, gatewayMAC, gatewayIP,
-		softether.SingleUser(cfg.User, cfg.Pass))
+		func(u string) (string, bool) { p, ok := users[u]; return p, ok })
 
 	logger := vlog.From(cfg.Logger)
 	if cfg.Logger == nil {
 		logger = vlog.Text(os.Stderr)
 	}
 	srv.SetLogger(logger.Printf)
+	out := &Server{}
+	srv.SetSessionHooks(func(user string, ip net.IP, remote net.Addr, end func()) uint64 {
+		id := out.OpenSession(client.SessionEvent{User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(remote)})
+		out.SetSessionEnder(id, end)
+		return id
+	}, func(id uint64) { out.CloseSession(id, "disconnected", time.Time{}) })
 
 	if cfg.Shape > 0 {
 		srv.SetShaper(dataplane.NewShaper(dataplane.ShapeConfig{Bytes: cfg.Shape}), tunnelMTU+ethHeaderLen)
@@ -392,22 +461,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if port == 0 {
 		port = softether.DefaultPort
 	}
-	return &Server{
-		tap:        tap,
-		server:     srv,
-		tlsCfg:     tlsCfg,
-		listenIP:   listenIP,
-		listenPort: port,
-		log:        logger,
-		closed:     make(chan struct{}),
-	}, nil
+	out.tap, out.server, out.tlsCfg = tap, srv, tlsCfg
+	out.listenIP, out.listenPort, out.log, out.closed = listenIP, port, logger, make(chan struct{})
+	return out, nil
 }
 
 // ListenAndServe binds the TLS listener and starts serving. Per the contract in
 // client/client.go, NewServer opened the TAP and validated; the socket is bound
 // only here.
 func (s *Server) ListenAndServe() error {
-	ln, err := tls.Listen("tcp", net.JoinHostPort(s.listenIP, strconv.Itoa(s.listenPort)), s.tlsCfg)
+	ln, err := client.ListenTLS(net.JoinHostPort(s.listenIP, strconv.Itoa(s.listenPort)), s.tlsCfg)
 	if err != nil {
 		return fmt.Errorf("softether: listen: %w", err)
 	}
@@ -423,6 +486,7 @@ func (s *Server) ListenAndServe() error {
 
 // Close shuts down the server.
 func (s *Server) Close() error {
+	s.CloseAllSessions("shutdown") // before the connections close, which would say "disconnected"
 	s.server.Close()
 	if s.ln != nil {
 		s.ln.Close()
@@ -465,6 +529,7 @@ func parseServerOptions(opts map[string]string) (client.Server, error) {
 		Listen:  opts[OptServerListen],
 		User:    opts[OptServerUser],
 		Pass:    opts[OptServerPass],
+		Users:   opts[OptServerUsers],
 		Cert:    opts[OptServerCert],
 		Key:     opts[OptServerKey],
 		Pool:    opts[OptServerPool],
@@ -494,8 +559,9 @@ func init() {
 	client.RegisterServerOpts("softether", []client.OptSpec{
 		{Key: OptServerCert, Kind: client.OptFilePath, Required: true, Generate: "tls", Help: "path to TLS certificate PEM"},
 		{Key: OptServerKey, Kind: client.OptFilePath, Required: true, Secret: true, Generate: "tls", Help: "path to TLS private key PEM"},
-		{Key: OptServerUser, Kind: client.OptStr, Required: true, Help: "username to accept"},
-		{Key: OptServerPass, Kind: client.OptStr, Required: true, Secret: true, Help: "password to accept"},
+		{Key: OptServerUser, Kind: client.OptStr, Help: "username to accept; the one-user shorthand for users-file, and one of the two is required"},
+		{Key: OptServerPass, Kind: client.OptStr, Secret: true, Help: "password to accept"},
+		{Key: OptServerUsers, Kind: client.OptFilePath, Secret: true, Help: "file of user:password lines, in plaintext (SoftEther's challenge needs the password itself)"},
 		{Key: OptServerTUN, Kind: client.OptStr, Help: "TAP interface name (empty = kernel picks)"},
 		{Key: OptServerPool, Kind: client.OptCIDR, Default: "10.70.0.0/24", Help: "address pool (default 10.70.0.0/24)"},
 		{Key: OptServerListen, Kind: client.OptStr, Default: "0.0.0.0", Help: "local IP to bind the TLS listener on (default 0.0.0.0)"},

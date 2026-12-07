@@ -14,6 +14,7 @@ import (
 
 	"github.com/xen0bit/veepin/client"
 	"github.com/xen0bit/veepin/dataplane"
+	"github.com/xen0bit/veepin/internal/certrevoke"
 	"github.com/xen0bit/veepin/internal/ikev2/eap"
 	"github.com/xen0bit/veepin/internal/ikev2/ike"
 	"github.com/xen0bit/veepin/internal/pqpolicy"
@@ -62,6 +63,9 @@ type ServerConfig struct {
 	CertFile     string
 	KeyFile      string
 	ClientCAFile string
+	// CRLFile, if set, is a revocation list one of ClientCAFile's CAs signed:
+	// a client certificate it names is refused.
+	CRLFile string
 
 	// TCP additionally accepts RFC 8229/9329 TCP-encapsulated IKE and ESP on TCP
 	// port 4500, for clients whose network blocks UDP. It is additive: the UDP
@@ -91,6 +95,15 @@ type ServerConfig struct {
 	// confidentiality half of RFC 9347. It costs that bandwidth continuously,
 	// idle or not, and applies only where IPTFS is also set.
 	IPTFSRate int
+
+	// DPDDelay and DPDTimeout set the server's checks on silent clients: after
+	// DPDDelay with nothing authenticated from a client, the server asks it
+	// whether it is alive, and after DPDTimeout more of silence it ends the
+	// client's IKE SA, returns its address to the pool and closes its session
+	// as "unreachable". Zero means the defaults (30 s and 150 s); a negative
+	// DPDDelay turns the checks off.
+	DPDDelay   time.Duration
+	DPDTimeout time.Duration
 
 	// Logger receives progress logs; nil discards them.
 	Logger *slog.Logger
@@ -124,6 +137,12 @@ type Server struct {
 
 	gateway  net.IP
 	gateway6 netip.Addr
+
+	// SessionHub makes the server a client.SessionReporter. A pointer, because
+	// the engine is handed it before this struct exists: a session is one
+	// identity holding one lease, opened in IKE_AUTH and closed when the IKE
+	// SA's deletion releases the lease.
+	*client.SessionHub
 }
 
 // NewServer builds a server from cfg: it opens the TUN device, creates the
@@ -162,12 +181,33 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		serverCert = c
 	}
 	var clientCAs *x509.CertPool
+	var revoked *certrevoke.List
 	if cfg.ClientCAFile != "" {
 		pool, err := loadCAPool(cfg.ClientCAFile)
 		if err != nil {
 			return nil, fmt.Errorf("ikev2: client CA bundle: %w", err)
 		}
 		clientCAs = pool
+	}
+	if cfg.CRLFile != "" {
+		if cfg.ClientCAFile == "" {
+			return nil, fmt.Errorf("ikev2: %s needs %s: a list is checked against the CA that signed it", OptServerCRL, OptServerClientCA)
+		}
+		bundle, err := os.ReadFile(cfg.ClientCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("ikev2: client CA bundle: %w", err)
+		}
+		cas, err := certrevoke.ParseCAs(bundle)
+		if err != nil {
+			return nil, fmt.Errorf("ikev2: client CA bundle: %w", err)
+		}
+		raw, err := os.ReadFile(cfg.CRLFile)
+		if err != nil {
+			return nil, fmt.Errorf("ikev2: %w", err)
+		}
+		if revoked, err = certrevoke.Parse(raw, cas); err != nil {
+			return nil, fmt.Errorf("ikev2: %w", err)
+		}
 	}
 	poolCIDR := cfg.Pool
 	if poolCIDR == "" {
@@ -205,7 +245,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, fmt.Errorf("ikev2: open TUN: %w", err)
 	}
 
+	sessions := &client.SessionHub{}
 	srv, err := ike.NewServer(ike.Config{
+		Sessions:               sessions,
 		ListenIP:               cfg.ListenIP,
 		Port500:                cfg.Port500,
 		Port4500:               cfg.Port4500,
@@ -214,11 +256,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		PublicIP:               cfg.PublicIP,
 		ServerCert:             serverCert,
 		ClientCAs:              clientCAs,
+		CheckClientCert:        revoked.Check,
 		IPTFS:                  cfg.IPTFS,
 		RequirePostQuantum:     cfg.PostQuantumOnly,
 		RequirePostQuantumAuth: cfg.PostQuantumOnly,
 		IPTFSRate:              cfg.IPTFSRate,
 		TCP:                    cfg.TCP,
+		DPDDelay:               cfg.DPDDelay,
+		DPDTimeout:             cfg.DPDTimeout,
 		Logger:                 logger,
 		AssignAddr: func(want ike.AddressRequest) (ike.Assignment, error) {
 			var a ike.Assignment
@@ -274,6 +319,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		ike: srv, pump: pump, tun: tun,
 		pool: pool, pool6: pool6,
 		gateway: gateway, gateway6: gateway6,
+		SessionHub: sessions,
 	}, nil
 }
 
@@ -321,6 +367,10 @@ func (s *Server) ListenAndServe() error {
 
 // Close stops the data path and releases the TUN device and sockets.
 func (s *Server) Close() error {
+	// Sessions end as "shutdown" first: closing the engine drops each
+	// client's connection, and that path would otherwise close them as
+	// "disconnected", which is not what happened.
+	s.CloseAllSessions("shutdown")
 	s.pump.Close()
 	err := s.ike.Close()
 	s.tun.Close()
@@ -344,6 +394,10 @@ func (s *Server) Abandon() { s.tun.Close() }
 // re-signatured Abandon compiles fine and the assertion silently starts failing,
 // which reads as the leak coming back.
 var _ client.AbandonableServer = (*Server)(nil)
+
+// Server implements client.SessionReporter, found by type assertion like the
+// two above.
+var _ client.SessionReporter = (*Server)(nil)
 
 // Peers implements client.PeerDescriber so the management panel shows who is
 // connected. One entry per established Child SA: the client's IKE identity, the
@@ -384,6 +438,7 @@ const (
 	OptServerCert     = "cert"      // server certificate PEM (enables certificate auth)
 	OptServerKey      = "key"       // server private-key PEM
 	OptServerClientCA = "client-ca" // CA bundle PEM enabling client certificate auth
+	OptServerCRL      = "crl"       // revocation list a client CA signed: certificates it names are refused
 	OptServerShape    = "shape"     // per-flow downstream shaping budget in bytes (0 = off)
 	OptServerIPTFS    = "iptfs"     // permit AGGFRAG (RFC 9347) for clients that request it
 	// OptServerIPTFSRate turns AGGFRAG into IP-TFS proper. It is a rate rather
@@ -394,6 +449,11 @@ const (
 	// OptServerTCP additionally accepts RFC 8229/9329 TCP encapsulation on TCP
 	// 4500. Additive, not a mode: UDP keeps working.
 	OptServerTCP = "tcp"
+	// OptServerDPDDelay and OptServerDPDTimeout, in seconds, set when the
+	// server checks on a silent client and when it gives up on one (RFC 7296
+	// section 2.4). A delay of 0 turns the checks off.
+	OptServerDPDDelay   = "dpd-delay"
+	OptServerDPDTimeout = "dpd-timeout"
 )
 
 func init() {
@@ -411,10 +471,13 @@ func init() {
 		{Key: OptServerCert, Kind: client.OptFilePath, Help: "server certificate PEM (enables certificate auth instead of PSK)"},
 		{Key: OptServerKey, Kind: client.OptFilePath, Secret: true, Help: "server private-key PEM (with cert)"},
 		{Key: OptServerClientCA, Kind: client.OptFilePath, Help: "CA bundle PEM enabling client certificate auth"},
+		{Key: OptServerCRL, Kind: client.OptFilePath, Help: "revocation list (PEM or DER) signed by a client CA: client certificates it names are refused"},
 		client.ShapeOpt(OptServerShape, "downstream"),
 		{Key: OptServerIPTFS, Kind: client.OptBool, Help: "permit AGGFRAG / IP-TFS (RFC 9347) for clients that request it"},
 		{Key: OptServerIPTFSRate, Kind: client.OptInt, Default: "0", Help: "constant-rate IP-TFS transmission in bytes/sec on AGGFRAG SAs; 0 = aggregation only. Costs this bandwidth continuously, idle or not"},
 		{Key: OptServerTCP, Kind: client.OptBool, Help: "also accept TCP-encapsulated IKE and ESP (RFC 8229/9329) on TCP 4500, for clients whose network blocks UDP"},
+		{Key: OptServerDPDDelay, Kind: client.OptInt, Default: "30", Help: "seconds a client may be silent before the server checks it is alive; 0 = never check"},
+		{Key: OptServerDPDTimeout, Kind: client.OptInt, Default: "150", Help: "seconds a checked client may stay silent before its IKE SA, address and session end"},
 	})
 }
 
@@ -433,6 +496,7 @@ func parseServerOptions(opts map[string]string) (client.Server, error) {
 		CertFile:        opts[OptServerCert],
 		KeyFile:         opts[OptServerKey],
 		ClientCAFile:    opts[OptServerClientCA],
+		CRLFile:         opts[OptServerCRL],
 		TCP:             opts[OptServerTCP] == "true",
 		PostQuantumOnly: pqpolicy.Requested(opts),
 		Logger:          slog.New(vlog.NewTextHandler(os.Stdout, slog.LevelInfo)),
@@ -466,6 +530,23 @@ func parseServerOptions(opts map[string]string) (client.Server, error) {
 			return nil, fmt.Errorf("ikev2: invalid %s %q", OptServerShape, v)
 		}
 		cfg.Shape = n
+	}
+	if v := opts[OptServerDPDDelay]; v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("ikev2: invalid %s %q", OptServerDPDDelay, v)
+		}
+		cfg.DPDDelay = time.Duration(n) * time.Second
+		if n == 0 {
+			cfg.DPDDelay = -1 // off; the zero Duration means the default
+		}
+	}
+	if v := opts[OptServerDPDTimeout]; v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("ikev2: invalid %s %q", OptServerDPDTimeout, v)
+		}
+		cfg.DPDTimeout = time.Duration(n) * time.Second
 	}
 	return NewServer(cfg)
 }

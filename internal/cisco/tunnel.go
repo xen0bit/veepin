@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"sync/atomic"
+	"time"
 
 	"github.com/xen0bit/veepin/dataplane"
 	"github.com/xen0bit/veepin/internal/ikev2/esp"
@@ -36,6 +37,10 @@ type Tunnel struct {
 	// one of routes. A server sets it, because its routes are the address
 	// Mode-Config assigned; see dataplane.SourceCheckedTunnel.
 	checkSource bool
+
+	// lastRecv is the Unix second of the last ESP packet that authenticated,
+	// which is the gateway's evidence the client is still there.
+	lastRecv atomic.Int64
 }
 
 // VerifyInboundSource implements dataplane.SourceCheckedTunnel.
@@ -89,6 +94,9 @@ func (t *Tunnel) Decapsulate(espPkt []byte) ([]byte, error) {
 	inner, nextHeader, err := t.sa.Decapsulate(espPkt)
 	if err != nil {
 		return nil, err
+	}
+	if now := time.Now().Unix(); t.lastRecv.Load() != now {
+		t.lastRecv.Store(now)
 	}
 	switch nextHeader {
 	case 59: // NoNextHeader: a pure filler packet with nothing inside.

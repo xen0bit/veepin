@@ -50,8 +50,24 @@ stateDiagram-v2
     ESTABLISHED --> DELETING: INFORMATIONAL Delete
     DELETING --> CLOSED
     ESTABLISHED --> CLOSED: fatal error / peer gone
+    INITIAL --> CLOSED: half-open timeout
+    SA_INIT_DONE --> CLOSED: half-open timeout
+    ESTABLISHED --> CLOSED: silent through liveness checks
     CLOSED --> [*]
 ```
+
+**Liveness, both ways (RFC 7296 §2.4).** The server sweeps its SAs
+(`server_liveness.go`). An established peer silent for `Config.DPDDelay` (no
+authenticated IKE message, no authenticated ESP on any Child SA) gets an empty
+`INFORMATIONAL` request from the server's own message-ID space, retransmitted
+with backoff; one that stays silent for `DPDTimeout` more has its Child SAs
+removed from the data path, its lease released and its session closed as
+`unreachable`, timed at the last authenticated packet. An SA that never
+established, or one an IKE rekey retired whose Delete never came, is dropped
+after `HalfOpenTimeout` without a probe. The client answers the server's empty
+`INFORMATIONAL` requests (`answerPeerRequest`) and keeps them out of the inbox
+its own exchanges read responses from: taken as a response, a request decrypts
+under the same keys and would advance `sendMsgID` past an unanswered request.
 
 ## API surface
 

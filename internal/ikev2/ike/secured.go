@@ -10,7 +10,8 @@ import (
 // IKE_SA_INIT).
 func (s *Server) handleSecured(pkt []byte, hdr payload.Header, remote *net.UDPAddr, ex payload.ExchangeType, on4500 bool) {
 	if hdr.IsResponse() {
-		return // pure responder
+		s.handleResponse(pkt, hdr, remote, on4500) // to the server's liveness check, or dropped
+		return
 	}
 	sa := s.lookupByRSPI(hdr.ResponderSPI)
 	if sa == nil {

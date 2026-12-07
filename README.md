@@ -415,7 +415,7 @@ formats, and what it interoperates with — has its own page:
 ### More than one user
 
 Every protocol that authenticates a person by password — AnyConnect, Cisco
-IPsec, Fortinet, GlobalProtect, Ivanti, L2TP/IPsec, SSH and SSTP — takes
+IPsec, Fortinet, GlobalProtect, Ivanti, L2TP/IPsec, SoftEther, SSH and SSTP — takes
 `-users-file`, a file of `username:secret` lines:
 
 ```
@@ -431,8 +431,9 @@ terminal it turns echo off and asks twice, and a piped password is read once and
 unchanged. The format is bcrypt's own, so `htpasswd -B` works too.
 
 Whether the secret may be a verifier is a property of the protocol rather than
-a setting. SSTP and L2TP/IPsec are MS-CHAPv2: both ends derive their response
-*from* the password, so those files hold plaintext passwords and veepin refuses
+a setting. SSTP and L2TP/IPsec are MS-CHAPv2, and SoftEther answers a
+challenge: both ends derive their response *from* the password, so those files
+hold plaintext passwords and veepin refuses
 a hash at startup rather than accepting one and failing every login. See
 [doc/security.md](doc/security.md#half-the-password-protocols-must-store-the-password-itself)
 for the table and what it costs.

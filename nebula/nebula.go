@@ -96,6 +96,7 @@ const (
 	OptLighthouses  = "lighthouses"   // comma-separated overlay addresses
 	OptAmLighthouse = "am-lighthouse" // "true" to answer lighthouse queries
 	OptRelays       = "relays"        // comma-separated overlay addresses of hosts that may relay for us
+	OptUnsafeRoutes = "unsafe-routes" // "prefix=overlay-address,..." routes beyond the overlay, through a host that routes them
 	OptRelayFor     = "relay-for"     // "true" to forward traffic for other hosts
 	OptCipher       = "cipher"        // "aes" (default) or "chachapoly"
 	OptTUN          = "tun"           // TUN interface name
@@ -155,6 +156,23 @@ type Config struct {
 
 	// Logger receives operational messages. Nil discards them.
 	Logger *slog.Logger
+
+	// Blocklist are certificate fingerprints (hex SHA-256) to refuse, whatever
+	// CA signed them: revoked hosts.
+	Blocklist []string
+
+	// UnsafeRoutes send prefixes outside the overlay through an overlay host
+	// whose certificate names them (Nebula's unsafe_routes).
+	UnsafeRoutes []inebula.UnsafeRoute
+
+	// Sessions, if set, has the host report each peer that holds a tunnel to
+	// it: a lighthouse serving a VPN (Server sets it).
+	Sessions *client.SessionHub
+
+	// tun is a TUN already open, which Dial uses instead of opening one: a
+	// lighthouse opens its own in NewServer, before it serves, so its host
+	// networking can be set up on it.
+	tun *dataplane.TUN
 }
 
 // Session is a running nebula host.
@@ -197,13 +215,15 @@ func Dial(ctx context.Context, cfg Config) (*Session, client.Result, error) {
 		return nil, client.Result{}, fmt.Errorf("nebula: listening on %s: %w", listen, err)
 	}
 
-	tun, err := dataplane.OpenTUN(cfg.TUNName)
-	if err != nil {
-		_ = conn.Close()
-		return nil, client.Result{}, fmt.Errorf("nebula: opening TUN: %w", err)
+	tun := cfg.tun
+	if tun == nil {
+		if tun, err = dataplane.OpenTUN(cfg.TUNName); err != nil {
+			_ = conn.Close()
+			return nil, client.Result{}, fmt.Errorf("nebula: opening TUN: %w", err)
+		}
 	}
 
-	host, err := inebula.NewHost(&inebula.Config{
+	hcfg := &inebula.Config{
 		Identity:     identity,
 		CAs:          pool,
 		Cipher:       cfg.Cipher,
@@ -213,7 +233,26 @@ func Dial(ctx context.Context, cfg Config) (*Session, client.Result, error) {
 		Relays:       cfg.Relays,
 		RelayFor:     cfg.RelayFor,
 		Logger:       loggerOrDiscard(cfg.Logger),
-	}, dataplane.NewPacketConn(conn), tun)
+		UnsafeRoutes: cfg.UnsafeRoutes,
+	}
+	if len(cfg.Blocklist) > 0 {
+		hcfg.Blocklist = map[string]bool{}
+		for _, fp := range cfg.Blocklist {
+			hcfg.Blocklist[strings.ToLower(strings.TrimSpace(fp))] = true
+		}
+	}
+	if hub := cfg.Sessions; hub != nil {
+		// The handshake proved the peer holds the key its certificate names,
+		// and the certificate chained to a CA this host trusts: the name in it
+		// is who it is.
+		hcfg.OpenSession = func(user string, addrs []netip.Prefix, outer netip.AddrPort, end func()) uint64 {
+			id := hub.OpenSession(client.SessionEvent{User: user, Auth: "certificate", Addrs: addrs, Outer: outer})
+			hub.SetSessionEnder(id, end)
+			return id
+		}
+		hcfg.CloseSession = hub.CloseSession
+	}
+	host, err := inebula.NewHost(hcfg, dataplane.NewPacketConn(conn), tun)
 	if err != nil {
 		_ = conn.Close()
 		_ = tun.Close()
@@ -385,6 +424,18 @@ func parseOptions(opts map[string]string) (client.Dialer, error) {
 		}
 	}
 
+	for r := range strings.SplitSeq(opts[OptUnsafeRoutes], ",") {
+		if r = strings.TrimSpace(r); r == "" {
+			continue
+		}
+		pfx, via, ok := strings.Cut(r, "=")
+		p, perr := netip.ParsePrefix(strings.TrimSpace(pfx))
+		a, aerr := netip.ParseAddr(strings.TrimSpace(via))
+		if !ok || perr != nil || aerr != nil || !p.Addr().Is4() || !a.Is4() {
+			return nil, fmt.Errorf("nebula: %s %q: want prefix=overlay-address", OptUnsafeRoutes, r)
+		}
+		cfg.UnsafeRoutes = append(cfg.UnsafeRoutes, inebula.UnsafeRoute{Prefix: p.Masked(), Via: a})
+	}
 	if v := opts[OptRelays]; v != "" {
 		for s := range strings.SplitSeq(v, ",") {
 			s = strings.TrimSpace(s)

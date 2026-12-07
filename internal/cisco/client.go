@@ -157,8 +157,15 @@ func (c *Client) Wait() error {
 	return c.closeErr
 }
 
-// Close tears the tunnel down.
+// Close tears the tunnel down, telling the gateway first so it can end the
+// session now rather than by dead-peer detection.
 func (c *Client) Close() error {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if !closed && c.ike != nil {
+		_ = c.ike.Delete()
+	}
 	c.fail(nil)
 	return c.closeErr
 }

@@ -153,7 +153,12 @@ type Client struct {
 	saInitReq  []byte
 	saInitResp []byte
 	sendMsgID  uint32
-	on4500     bool // true once floated to NAT-T port 4500 (IKE needs the marker)
+	// peerMsgID is the message ID the server's next request will carry, and
+	// peerResp our sealed answer to its last one, resent if it retransmits
+	// (answerPeerRequest).
+	peerMsgID uint32
+	peerResp  [][]byte
+	on4500    bool // true once floated to NAT-T port 4500 (IKE needs the marker)
 
 	// mobike is true once the server confirmed MOBIKE_SUPPORTED in IKE_AUTH,
 	// which is the precondition for Roam.

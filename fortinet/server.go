@@ -120,6 +120,11 @@ type Server struct {
 	udpConn *net.UDPConn
 	started bool
 	closed  bool
+
+	// SessionHub makes the server a client.SessionReporter: a session is one
+	// user, proved at login (with a second factor when configured), holding
+	// one address until its tunnel ends.
+	*client.SessionHub
 }
 
 // NewServer validates the configuration, loads the keypair, allocates the pool
@@ -171,7 +176,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, fmt.Errorf("fortinet: opening TUN: %w", err)
 	}
 
+	sessions := &client.SessionHub{}
 	engineCfg := ifortinet.ServerConfig{
+		Sessions:    sessions,
 		Users:       cfg.Users,
 		Pool:        pool,
 		ServerIP:    gateway,
@@ -212,6 +219,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		gateway: gateway,
 		tun:     tun,
 		engine:  engine,
+
+		SessionHub: sessions,
 	}, nil
 }
 
@@ -237,7 +246,7 @@ func (s *Server) ListenAndServe() error {
 		listenIP = "0.0.0.0"
 	}
 	addr := net.JoinHostPort(listenIP, strconv.Itoa(port))
-	ln, err := tls.Listen("tcp", addr, s.tlsCfg)
+	ln, err := client.ListenTLS(addr, s.tlsCfg)
 	if err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("fortinet: listen: %w", err)
@@ -288,6 +297,10 @@ func (s *Server) Close() error {
 	httpSrv := s.httpSrv
 	s.mu.Unlock()
 
+	// Sessions end as "shutdown" first: closing the engine drops each
+	// client's connection, and that path would otherwise close them as
+	// "disconnected", which is not what happened.
+	s.CloseAllSessions("shutdown")
 	if httpSrv != nil {
 		_ = httpSrv.Close()
 	}
@@ -311,6 +324,9 @@ func (s *Server) Abandon() { s.tun.Close() }
 // re-signatured Abandon compiles fine and the assertion silently starts failing,
 // which reads as the leak coming back.
 var _ client.AbandonableServer = (*Server)(nil)
+
+// Server implements client.SessionReporter, found the same way.
+var _ client.SessionReporter = (*Server)(nil)
 
 // TUNName is the interface the server is bound to.
 func (s *Server) TUNName() string {

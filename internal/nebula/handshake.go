@@ -171,6 +171,7 @@ type handshakeConfig struct {
 	cipher   noiseCipher
 	identity *Identity
 	pool     *CAPool
+	blocked  map[string]bool // certificate fingerprints refused
 	now      func() time.Time
 	// eph pins the ephemeral keypair for a deterministic exchange. Tests set it;
 	// production leaves it nil and each handshake generates its own. It is a key
@@ -203,6 +204,9 @@ func (c *handshakeConfig) verifyPeer(raw []byte, staticKey []byte) (*Certificate
 
 	if _, err := c.pool.Verify(peer, c.clock()); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrPeerRejected, err)
+	}
+	if c.blocked[peer.Fingerprint()] {
+		return nil, fmt.Errorf("%w: certificate %q is blocklisted", ErrPeerRejected, peer.Name)
 	}
 	if _, ok := peer.Address(); !ok {
 		return nil, fmt.Errorf("%w: certificate %q carries no overlay address", ErrPeerRejected, peer.Name)

@@ -228,6 +228,17 @@ func TestAggressiveModeWrongPassword(t *testing.T) {
 	p := newPair(t, initCfg, respCfg)
 	p.run(t)
 
+	// The pair settles on the first side to fail, which may be the
+	// initiator, told its password was refused: the responder's own verdict
+	// can land a moment later.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		p.mu.Lock()
+		done := p.respErr != nil || p.respRes != nil
+		p.mu.Unlock()
+		if done {
+			break
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !errors.Is(p.respErr, ErrAuth) {

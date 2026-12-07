@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/xen0bit/veepin/client"
 	"github.com/xen0bit/veepin/dataplane"
@@ -90,6 +91,10 @@ type ServerConfig struct {
 // but, like the other protocols, configures no host networking — Gateway and
 // Network report what the caller needs to do that.
 type Server struct {
+	// SessionHub makes the server a client.SessionReporter: a session opens
+	// once PPP proved the user and brought their address up.
+	client.SessionHub
+
 	eng     *engine.Server
 	tun     *dataplane.TUN
 	pool    *dataplane.AddrPool
@@ -141,7 +146,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, fmt.Errorf("l2tp: open TUN: %w", err)
 	}
 
-	eng := engine.NewServer(ikeConn, nattConn, tun, engine.ServerConfig{
+	out := &Server{tun: tun, pool: pool, gateway: gateway}
+	out.eng = engine.NewServer(ikeConn, nattConn, tun, engine.ServerConfig{
 		PSK:      []byte(cfg.PSK),
 		Users:    cfg.Users,
 		PublicIP: net.ParseIP(cfg.PublicIP),
@@ -150,8 +156,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		DNS:      cfg.DNS,
 		Shape:    cfg.Shape,
 		Logger:   logger,
+		OpenSession: func(user string, ip net.IP, outer *net.UDPAddr, end func()) uint64 {
+			id := out.OpenSession(client.SessionEvent{User: user, Auth: "password", Addrs: client.HostPrefixes(ip), Outer: client.OuterOf(outer)})
+			out.SetSessionEnder(id, end)
+			return id
+		},
+		CloseSession: func(id uint64) { out.CloseSession(id, "disconnected", time.Time{}) },
 	})
-	return &Server{eng: eng, tun: tun, pool: pool, gateway: gateway}, nil
+	return out, nil
 }
 
 // ListenAndServe serves clients until Close. It blocks.
@@ -159,6 +171,7 @@ func (s *Server) ListenAndServe() error { return s.eng.Serve() }
 
 // Close stops the server and releases the TUN and socket.
 func (s *Server) Close() error {
+	s.CloseAllSessions("shutdown")
 	err := s.eng.Close()
 	s.tun.Close()
 	return err

@@ -16,6 +16,7 @@ import (
 
 	"github.com/xen0bit/veepin/client"
 	"github.com/xen0bit/veepin/dataplane"
+	"github.com/xen0bit/veepin/internal/certrevoke"
 	"github.com/xen0bit/veepin/internal/openvpn/control"
 	"github.com/xen0bit/veepin/internal/openvpn/data"
 	"github.com/xen0bit/veepin/internal/openvpn/keys"
@@ -35,6 +36,9 @@ type ServerConfig struct {
 	CA   []byte
 	Cert []byte
 	Key  []byte
+	// CRL, if set, is a revocation list (PEM or DER) signed by the CA: a
+	// client certificate it names is refused. See certrevoke.
+	CRL []byte
 
 	// ListenIP is the local address to bind the UDP socket on; empty binds all.
 	ListenIP string
@@ -212,6 +216,11 @@ type Server struct {
 
 	mu      sync.Mutex
 	clients map[string]*serverClient
+
+	// SessionHub makes the server a client.SessionReporter: a session is one
+	// client, named by the certificate it proved it holds, holding its
+	// addresses from the push reply until it is reaped.
+	client.SessionHub
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -648,6 +657,7 @@ func (s *Server) handshake(cl *serverClient) {
 	cl.assignedIP = ip
 	cl.upAt = time.Now()
 	s.pump.AddTunnel(tun)
+	s.openClientSession(cl, tlsConn.ConnectionState().PeerCertificates)
 
 	s.logger.Printf("openvpn: client %s up, assigned %s (peer-id %d)", cl.addr, ip, peerID)
 	go s.serveClient(cl)
@@ -676,8 +686,7 @@ func (s *Server) serveClient(cl *serverClient) {
 			s.reapClient(cl, "control channel closed")
 			return
 		case <-tick.C:
-			if silent, gone := s.silentFor(cl); gone {
-				s.reapClient(cl, fmt.Sprintf("silent for %s", silent.Round(time.Second)))
+			if s.reapIfSilent(cl) {
 				return
 			}
 			pkt, err := cl.tunnel.cipher.Seal(data.Ping)
@@ -689,6 +698,34 @@ func (s *Server) serveClient(cl *serverClient) {
 			}
 		}
 	}
+}
+
+// openClientSession opens the established client's session. The TLS
+// handshake required a certificate chaining to the CA (RequireAndVerifyClientCert),
+// so the client proved it holds the key of the certificate it is named by: its
+// subject's common name, or the whole subject when that is empty.
+func (s *Server) openClientSession(cl *serverClient, peers []*x509.Certificate) {
+	if len(peers) == 0 {
+		return
+	}
+	user := peers[0].Subject.CommonName
+	if user == "" {
+		user = peers[0].Subject.String()
+	}
+	cl.session = s.OpenSession(client.SessionEvent{
+		Time: cl.upAt, User: user, Auth: "certificate", Addrs: cl.tunnel.routes, Outer: client.OuterOf(cl.addr),
+	})
+	s.SetSessionEnder(cl.session, func() { s.reapClientAs(cl, "ended from outside", "kicked", time.Time{}) })
+}
+
+// reapIfSilent reaps a client silent past pingRestart, closing its session as
+// "unreachable" at the last packet heard, and reports whether it did.
+func (s *Server) reapIfSilent(cl *serverClient) bool {
+	silent, gone := s.silentFor(cl)
+	if gone {
+		s.reapClientAs(cl, fmt.Sprintf("silent for %s", silent.Round(time.Second)), "unreachable", time.Now().Add(-silent))
+	}
+	return gone
 }
 
 // silentFor reports how long the client has been silent, and whether that is
@@ -712,12 +749,22 @@ func (s *Server) silentFor(cl *serverClient) (time.Duration, bool) {
 // reverse. It is idempotent -- the liveness tick and a closed control channel
 // can both reach it -- and it is the only path that releases an address.
 func (s *Server) reapClient(cl *serverClient, reason string) {
+	s.reapClientAs(cl, reason, "disconnected", time.Time{})
+}
+
+// reapClientAs is reapClient that closes the client's session with
+// sessionReason, timed at at (zero for now): "unreachable" at the last packet
+// heard for a client that went silent.
+func (s *Server) reapClientAs(cl *serverClient, reason, sessionReason string, at time.Time) {
 	if !cl.reaped.CompareAndSwap(false, true) {
 		return
 	}
 	cl.ch.Close()
 	s.pump.RemoveTunnel(cl.tunnel)
 	s.pool.Release(cl.assignedIP)
+	if cl.session != 0 {
+		s.CloseSession(cl.session, sessionReason, at)
+	}
 
 	s.mu.Lock()
 	// Only when the map still names THIS session. A client that reconnected
@@ -779,6 +826,9 @@ func (s *Server) buildPushReply(ip net.IP, peerID uint32) []byte {
 // Close stops the server: the socket, the pump, and the TUN. It is idempotent.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
+		// Sessions first: the reaping that closing sets off would close them
+		// as "disconnected", which is not what happened.
+		s.CloseAllSessions("shutdown")
 		close(s.closed)
 		if s.pump != nil {
 			s.pump.Close()
@@ -832,6 +882,8 @@ type serverClient struct {
 	// reaped guards the teardown, which the liveness tick and a closed control
 	// channel can both reach.
 	reaped atomic.Bool
+	// session is the client's SessionHub ID, or zero.
+	session uint64
 }
 
 // serverTunnel is the data-path view of one client, implementing dataplane.Tunnel:
@@ -890,6 +942,16 @@ func serverTLSConfig(cfg *ServerConfig) (*tls.Config, error) {
 	if !pool.AppendCertsFromPEM(cfg.CA) {
 		return nil, errors.New("ca: no certificates parsed")
 	}
+	var revoked *certrevoke.List
+	if len(cfg.CRL) > 0 {
+		cas, err := certrevoke.ParseCAs(cfg.CA)
+		if err != nil {
+			return nil, fmt.Errorf("ca: %w", err)
+		}
+		if revoked, err = certrevoke.Parse(cfg.CRL, cas); err != nil {
+			return nil, err
+		}
+	}
 	tlsCfg := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS12,
@@ -921,6 +983,18 @@ func serverTLSConfig(cfg *ServerConfig) (*tls.Config, error) {
 		SessionTicketsDisabled: true,
 		ClientAuth:             tls.RequireAndVerifyClientCert,
 		ClientCAs:              pool,
+	}
+	if revoked != nil {
+		// Runs after the chain verified, and before pqpolicy's own check,
+		// which HardenTLS chains after this one.
+		tlsCfg.VerifyPeerCertificate = func(_ [][]byte, chains [][]*x509.Certificate) error {
+			for _, c := range chains {
+				if len(c) > 0 {
+					return revoked.Check(c[0])
+				}
+			}
+			return nil
+		}
 	}
 	if cfg.PostQuantumOnly {
 		// This was declared, set from the registry, and never read: `veepin

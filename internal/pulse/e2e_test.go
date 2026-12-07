@@ -105,6 +105,13 @@ type harness struct {
 // to it. withESP arms the UDP data path; shape enables downstream shaping.
 func newHarness(t *testing.T, withESP bool, shape int) *harness {
 	t.Helper()
+	return newHarnessWith(t, nil, withESP, shape)
+}
+
+// newHarnessWith is newHarness with the server's configuration adjusted by
+// edit before the client connects.
+func newHarnessWith(t *testing.T, edit func(*ServerConfig), withESP bool, shape int) *harness {
+	t.Helper()
 	pool, gateway, err := dataplane.NewAddrPool("10.70.0.0/24")
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +119,7 @@ func newHarness(t *testing.T, withESP bool, shape int) *harness {
 	serverTUN := newFakeTUN()
 	_, split, _ := net.ParseCIDR("10.70.0.0/24")
 
-	srv, err := NewServer(ServerConfig{
+	cfg := ServerConfig{
 		Users:    map[string]string{"alice": "hunter2"},
 		Pool:     pool,
 		ServerIP: gateway,
@@ -122,7 +129,11 @@ func newHarness(t *testing.T, withESP bool, shape int) *harness {
 		NoESP:    !withESP,
 		Shape:    shape,
 		MTU:      1400,
-	}, serverTUN)
+	}
+	if edit != nil {
+		edit(&cfg)
+	}
+	srv, err := NewServer(cfg, serverTUN)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -98,6 +98,14 @@ func TestParseIdentity(t *testing.T) {
 	if id := parseIdentity("vpn.example.com"); id.Type != ike.FQDNIdentity("vpn.example.com").Type {
 		t.Errorf("hostname did not parse as an FQDN identity: %+v", id)
 	}
+	// user@domain is an RFC 822 address, as a certificate's email SAN binds
+	// it (a netgraph-client is "<name>@client"); "@name" forces an FQDN.
+	if id := parseIdentity("box@client"); id.Type != ike.RFC822Identity("box@client").Type || string(id.Data) != "box@client" {
+		t.Errorf("user@domain did not parse as an RFC 822 identity: %+v", id)
+	}
+	if id := parseIdentity("@vpn.example.com"); id.Type != ike.FQDNIdentity("").Type || string(id.Data) != "vpn.example.com" {
+		t.Errorf("@name did not parse as that FQDN: %+v", id)
+	}
 }
 
 func TestServerGateway(t *testing.T) {

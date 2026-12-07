@@ -243,6 +243,9 @@ type Session struct {
 	// Dead-peer detection (RFC 3706).
 	dpdSeq  uint32
 	dpdWait chan struct{}
+	// deleted is set when the peer deleted the ISAKMP SA, in an Informational
+	// exchange that verified under it (Deleted).
+	deleted bool
 
 	// NAT traversal.
 	peerNATT bool // the peer advertised a NAT-T vendor ID

@@ -70,6 +70,12 @@ func TestAGSOSuperFrameGoesThroughThePacer(t *testing.T) {
 		t.Fatal("the super-frame's segments never reached the pacer")
 	}
 
+	// The pump counts a segment just after the pacer takes it, so the third
+	// may still be on its way to the counter when done closes.
+	deadline := time.Now().Add(2 * time.Second)
+	for pump.Stats().Total.TxPackets < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if got := pump.Stats().Total.TxPackets; got != 3 {
 		t.Errorf("TxPackets = %d, want 3: one per segment offered to the pacer", got)
 	}

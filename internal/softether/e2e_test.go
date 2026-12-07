@@ -238,3 +238,95 @@ func TestFrameReachesAnotherClient(t *testing.T) {
 		t.Fatal("the frame never reached the other client; the switch forwards nothing")
 	}
 }
+
+// A session is reported once the login proved its password, with the address
+// the server gave it, which the welcome names (the segment has no DHCP), and
+// reported closed when the connection ends. A refused login reports nothing.
+func TestSessionsAreReportedWithTheirAddress(t *testing.T) {
+	cert := selfSignedCert(t)
+	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+	server := NewServer(tlsCfg, NewBridge(DefaultAgeTime), MACAddr{0x00, 0x0c, 0x29, 0x01, 0x02, 0x03}, net.ParseIP("10.70.0.1"),
+		SingleUser("box@client", "s3cret"))
+	type event struct {
+		user string
+		ip   string
+		id   uint64
+	}
+	opened, closed := make(chan event, 4), make(chan uint64, 4)
+	server.SetSessionHooks(func(user string, ip net.IP, _ net.Addr, _ func()) uint64 {
+		opened <- event{user, ip.String(), 7}
+		return 7
+	}, func(id uint64) { closed <- id })
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() { _ = server.Serve(ln) }()
+
+	if bad, err := Connect(ln.Addr().String(), &tls.Config{InsecureSkipVerify: true}, "box@client", "wrong", "VPN"); err == nil {
+		bad.Close()
+		t.Fatal("a wrong password logged in")
+	}
+	cs, err := Connect(ln.Addr().String(), &tls.Config{InsecureSkipVerify: true}, "box@client", "s3cret", "VPN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-opened:
+		if ev.user != "box@client" || ev.ip != "10.70.0.2" {
+			t.Errorf("opened %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no session reported")
+	}
+	if got := cs.AssignedIP(); got.String() != "10.70.0.2" {
+		t.Errorf("the client was told %v, want the address the session holds", got)
+	}
+	cs.Close()
+	select {
+	case id := <-closed:
+		if id != 7 {
+			t.Errorf("closed %d", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session's end wasn't reported")
+	}
+	if len(opened) != 0 {
+		t.Error("the refused login was reported")
+	}
+}
+
+// A client's ARP for an address beyond the segment is answered with the
+// server's own interface, which routes it; one within the segment, or before
+// the server knows its interface, is left to the bridge.
+func TestProxyARPAnswersOnlyBeyondTheSegment(t *testing.T) {
+	s := NewServer(&tls.Config{}, NewBridge(DefaultAgeTime), MACAddr{0x00, 0x0c, 0x29, 0x01, 0x02, 0x03}, net.ParseIP("10.70.0.1"), nil)
+	client := MACAddr{0x02, 0, 0, 0, 0, 0x02}
+	request := func(target [4]byte) []byte {
+		f := make([]byte, 42)
+		copy(f[0:6], []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+		copy(f[6:12], client[:])
+		f[12], f[13] = 0x08, 0x06
+		f[14], f[15], f[16], f[17], f[18], f[19], f[20], f[21] = 0, 1, 8, 0, 6, 4, 0, 1
+		copy(f[22:28], client[:])
+		copy(f[28:32], []byte{10, 70, 0, 2})
+		copy(f[38:42], target[:])
+		return f
+	}
+	if _, ok := s.proxyARP(request([4]byte{10, 78, 0, 30})); ok {
+		t.Error("answered before the server knew its own interface")
+	}
+	local := MACAddr{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+	s.SetLocalMAC(local)
+	reply, ok := s.proxyARP(request([4]byte{10, 78, 0, 30}))
+	if !ok || !bytes.Equal(reply[0:6], client[:]) || !bytes.Equal(reply[22:28], local[:]) || !bytes.Equal(reply[28:32], []byte{10, 78, 0, 30}) || reply[21] != 2 {
+		t.Fatalf("reply % x", reply)
+	}
+	if _, ok := s.proxyARP(request([4]byte{10, 70, 0, 9})); ok {
+		t.Error("answered for an address on the segment")
+	}
+	if _, ok := s.proxyARP(request([4]byte{10, 78, 0, 30})[:40]); ok {
+		t.Error("answered a truncated frame")
+	}
+}

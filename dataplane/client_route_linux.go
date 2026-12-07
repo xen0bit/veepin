@@ -95,11 +95,21 @@ func (r *ClientRouter) Apply() error {
 	}
 	r.installed = true
 
-	// Host route: reach the VPN server via the physical gateway, so that the
-	// encapsulated ESP packets are NOT themselves routed into the tunnel. The
-	// route family follows the server's outer address.
+	// Host route: reach the VPN server the way it is reached now, so that the
+	// encapsulated packets are NOT themselves routed into the tunnel. That is
+	// the kernel's own path to it (`ip route get`), not the default gateway: a
+	// server on a directly attached network, or behind a more specific route,
+	// pinned through the default gateway stops receiving anything after the
+	// handshake. The route family follows the server's outer address.
 	if r.cfg.ServerIP != nil && gwIP != "" {
 		add := append(ipCmd(r.serverV6), "route", "add", r.cfg.ServerIP.String(), "via", gwIP, "dev", gwDev)
+		if via, dev, err := routeTo(r.cfg.ServerIP, r.serverV6); err == nil {
+			add = append(ipCmd(r.serverV6), "route", "add", r.cfg.ServerIP.String())
+			if via != "" {
+				add = append(add, "via", via)
+			}
+			add = append(add, "dev", dev)
+		}
 		if err := run(add); err != nil {
 			// Non-fatal if it already exists.
 			if !strings.Contains(err.Error(), "File exists") {
@@ -282,6 +292,41 @@ func ipCmd(v6 bool) []string {
 		return []string{"ip", "-6"}
 	}
 	return []string{"ip"}
+}
+
+// routeTo is the kernel's current path to ip: the next hop ("" when ip is on a
+// directly attached network) and the device.
+func routeTo(ip net.IP, v6 bool) (via, dev string, err error) {
+	fam := "-4"
+	if v6 {
+		fam = "-6"
+	}
+	out, err := exec.Command("ip", fam, "route", "get", ip.String()).CombinedOutput()
+	if err != nil {
+		return "", "", fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return parseRouteGet(string(out))
+}
+
+// parseRouteGet reads `ip route get`'s answer, e.g.
+// "198.18.2.10 dev eth1 src 198.18.2.60 uid 0" or
+// "8.8.8.8 via 192.168.1.1 dev eth0 src 192.168.1.5 uid 0". A path through a
+// tunnel's own device would be no path at all, but the router asks before it
+// routes anything into one.
+func parseRouteGet(out string) (via, dev string, err error) {
+	fields := strings.Fields(out)
+	for i := 0; i+1 < len(fields); i++ {
+		switch fields[i] {
+		case "via":
+			via = fields[i+1]
+		case "dev":
+			dev = fields[i+1]
+		}
+	}
+	if dev == "" || strings.HasPrefix(fields[0], "unreachable") || strings.HasPrefix(fields[0], "local") {
+		return "", "", fmt.Errorf("no route: %q", strings.TrimSpace(out))
+	}
+	return via, dev, nil
 }
 
 // defaultRoute returns the current default gateway IP and device for the given

@@ -428,7 +428,9 @@ var specificValues = map[string]func(dir string) string{
 	"nebula.lighthouses": func(string) string { return "10.42.0.1" },
 	// Same reason as lighthouses: a relay is named by its bare overlay
 	// address, and the generic comma-list value is a prefix.
-	"nebula.relays": func(string) string { return "10.42.0.1" },
+	"nebula.relays":        func(string) string { return "10.42.0.1" },
+	"nebula.unsafe-routes": func(string) string { return "10.78.0.0/24=10.42.0.1" },
+	"nebula.blocklist":     func(string) string { return "00ff" },
 	"nebula.static-hosts": func(string) string {
 		return "10.42.0.1=192.0.2.10:4242"
 	},

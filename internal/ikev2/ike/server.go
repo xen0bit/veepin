@@ -8,7 +8,9 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
+	"github.com/xen0bit/veepin/client"
 	"github.com/xen0bit/veepin/dataplane"
 	"github.com/xen0bit/veepin/internal/ikev2/eap"
 	"github.com/xen0bit/veepin/internal/ikev2/payload"
@@ -37,6 +39,9 @@ type Config struct {
 	// ClientCAs, if set, enables certificate authentication for clients and is
 	// the trust anchor their certificates must chain to.
 	ClientCAs *x509.CertPool
+	// CheckClientCert, if set, runs on a client's certificate once it has
+	// chained to ClientCAs: an error refuses it (a revocation list).
+	CheckClientCert func(*x509.Certificate) error
 
 	// EAPCredentials, if non-nil, enables EAP-MSCHAPv2 username/password
 	// authentication. When a client omits the AUTH payload in IKE_AUTH (asking
@@ -105,6 +110,9 @@ type Config struct {
 	AssignAddr func(AddressRequest) (Assignment, error)
 	// ReleaseAddr, if set, reclaims the assignment when the SA is torn down.
 	ReleaseAddr func(Assignment)
+	// Sessions, if set, is told when a lease begins and ends under an
+	// authenticated identity (client.SessionReporter, through the facade).
+	Sessions *client.SessionHub
 
 	// IPTFSRate, when positive, makes every AGGFRAG Child SA transmit at that
 	// many bytes per second regardless of load. It is the traffic-flow
@@ -127,6 +135,17 @@ type Config struct {
 	// OnChildSA is invoked when a Child SA is established (in addition to
 	// DataPath). Useful for tests and logging.
 	OnChildSA func(sa *IKESA, child *ChildSA)
+
+	// DPDDelay is how long an established peer may be silent (no
+	// authenticated IKE message or ESP) before the server checks it is
+	// alive; DPDTimeout is how long it may then stay silent before its IKE
+	// SA, lease and session end. Zero means the defaults (30 s, 150 s); a
+	// negative DPDDelay turns the checks off. HalfOpenTimeout (default 30 s)
+	// is how long an SA that never established may sit unheard from. See
+	// server_liveness.go.
+	DPDDelay        time.Duration
+	DPDTimeout      time.Duration
+	HalfOpenTimeout time.Duration
 }
 
 // DataPath is the interface the IKE layer uses to inform a data plane about
@@ -185,6 +204,15 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.Port4500 == 0 {
 		cfg.Port4500 = 4500
+	}
+	if cfg.DPDDelay == 0 {
+		cfg.DPDDelay = DefaultDPDDelay
+	}
+	if cfg.DPDTimeout <= 0 {
+		cfg.DPDTimeout = DefaultDPDTimeout
+	}
+	if cfg.HalfOpenTimeout <= 0 {
+		cfg.HalfOpenTimeout = DefaultHalfOpenTimeout
 	}
 	if len(cfg.LocalTS) == 0 {
 		cfg.LocalTS = []payload.TrafficSelector{allTrafficV4(), allTrafficV6()}
@@ -310,6 +338,9 @@ func (s *Server) ListenAndServe() error {
 	if s.tr == nil {
 		return fmt.Errorf("ike: server is closed")
 	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go s.runLiveness(stop)
 	s.tr.serve(s.handlePacket, s.isClosing)
 	return nil
 }
@@ -456,7 +487,11 @@ func (s *Server) storeSA(sa *IKESA) {
 	}
 }
 
-func (s *Server) deleteSA(sa *IKESA) {
+func (s *Server) deleteSA(sa *IKESA) { s.removeSA(sa, "disconnected", time.Time{}) }
+
+// removeSA drops sa from the registry, releases its lease and closes its
+// session with reason, at at (zero for now).
+func (s *Server) removeSA(sa *IKESA, reason string, at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.byRSPI, sa.ResponderSPI)
@@ -469,6 +504,10 @@ func (s *Server) deleteSA(sa *IKESA) {
 	}
 	if s.cfg.ReleaseAddr != nil && (sa.ClientIP != nil || sa.ClientIP6 != nil) {
 		s.cfg.ReleaseAddr(sa.assigned)
+	}
+	if sa.session != 0 && s.cfg.Sessions != nil {
+		s.cfg.Sessions.CloseSession(sa.session, reason, at)
+		sa.session = 0
 	}
 }
 

@@ -33,6 +33,17 @@ func (c *Client) Deliver(pkt []byte) {
 	if !c.attached.Load() {
 		return
 	}
+	// A request from the server is not the response an exchange is waiting
+	// for, though it decrypts under the same keys: taken as one, it would
+	// "answer" our request, advance sendMsgID past a request the server never
+	// answered, and leave every later exchange (rekey included) with a message
+	// ID the server refuses.
+	if hdr, err := payload.ParseHeader(pkt); err != nil || !hdr.IsResponse() {
+		if err == nil {
+			c.answerPeerRequest(pkt, hdr)
+		}
+		return
+	}
 	select {
 	case c.inbox <- pkt:
 	default:
@@ -82,4 +93,59 @@ func (c *Client) SendDPD(ctx context.Context) error {
 	}
 	c.sendMsgID = msgID + 1
 	return nil
+}
+
+// answerPeerRequest answers the server's liveness check (RFC 7296 section 2.4:
+// an empty INFORMATIONAL request, which a live peer must answer). A server that
+// gets no answer counts the client as gone and ends its IKE SA, so a client
+// that ignores these is cut off whenever its tunnel is idle. Other requests
+// from the server are dropped, as before.
+//
+// It runs on the data path's read loop and must not block: if an exchange of
+// our own holds exchMu, the request is dropped, since that exchange is already
+// showing the server we are alive and the server retransmits. Holding exchMu
+// also keeps the SA's keys and SPIs still while we read them (RekeyIKE swaps
+// them under it).
+func (c *Client) answerPeerRequest(pkt []byte, hdr payload.Header) {
+	if hdr.ExchangeType != payload.INFORMATIONAL || hdr.Flags&payload.FlagInitiator != 0 {
+		return
+	}
+	if !c.exchMu.TryLock() {
+		return
+	}
+	defer c.exchMu.Unlock()
+	if hdr.InitiatorSPI != c.spiI || hdr.ResponderSPI != c.spiR {
+		return
+	}
+	if c.peerResp != nil && hdr.MessageID+1 == c.peerMsgID {
+		_ = c.writeIKEAll(c.peerResp) // our answer was lost: the same answer again
+		return
+	}
+	if hdr.MessageID != c.peerMsgID {
+		return
+	}
+	msg, err := payload.ParseMessage(pkt)
+	if err != nil {
+		return
+	}
+	sk := msg.Find(payload.TypeSK)
+	if sk == nil {
+		return
+	}
+	first, inner, err := decryptSK(pkt, hdr, *sk, c.suite, c.keys, dirResponderToInitiator)
+	if err != nil || first != payload.NoNextPayload || len(inner) != 0 {
+		return // forged, or a request we don't act on
+	}
+	resp := payload.Header{
+		InitiatorSPI: c.spiI, ResponderSPI: c.spiR, Version: 0x20,
+		ExchangeType: payload.INFORMATIONAL, Flags: payload.FlagInitiator | payload.FlagResponse,
+		MessageID: hdr.MessageID,
+	}
+	pkts, err := sealMaybeFragment(resp, c.suite, c.keys, dirInitiatorToResponder, payload.NoNextPayload, nil, false)
+	if err != nil {
+		return
+	}
+	if c.writeIKEAll(pkts) == nil {
+		c.peerMsgID, c.peerResp = hdr.MessageID+1, pkts
+	}
 }

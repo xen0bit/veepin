@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xen0bit/veepin/client"
 	"github.com/xen0bit/veepin/dataplane"
 	"github.com/xen0bit/veepin/internal/userdb"
 	"github.com/xen0bit/veepin/internal/vlog"
@@ -37,6 +38,9 @@ import (
 
 // ServerConfig configures a GlobalProtect gateway.
 type ServerConfig struct {
+	// Sessions, if set, is told when each authenticated user takes and gives
+	// back an address (client.SessionReporter, through the facade).
+	Sessions *client.SessionHub
 	// Users maps a username to its password. A user absent here is rejected.
 	Users map[string]string
 	// Pool allocates client addresses.
@@ -87,6 +91,8 @@ type session struct {
 	// return to the gate exactly once, whichever of the several ends gets there
 	// first.
 	releaseOnce sync.Once
+	// hubID is the client.SessionHub session this login opened, or zero.
+	hubID uint64
 	// link is the session's one data path, ESP or SSL, guarded by Server.mu.
 	// One owner per session is what keeps the address and the route to it in
 	// step: a second tunnel replaces the first rather than outliving it, and
@@ -252,13 +258,25 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cookie := newAuthCookie()
-	s.mu.Lock()
-	s.expireSessionsLocked()
-	s.sessions[cookie] = &session{
+	sess := &session{
 		user:    req.User,
 		addr:    addr,
 		expires: time.Now().Add(sessionTTL),
 	}
+	// The password proved the user, and the address is theirs from here until
+	// releaseOnce gives it back -- whether their tunnel ends or the login
+	// expires unused.
+	if s.cfg.Sessions != nil {
+		outer, _ := netip.ParseAddrPort(r.RemoteAddr)
+		sess.hubID = s.cfg.Sessions.OpenSession(client.SessionEvent{
+			User: req.User, Auth: "password", Addrs: client.HostPrefixes(addr), Outer: outer,
+		})
+		// release ends whichever data path it took, and the login itself.
+		s.cfg.Sessions.SetSessionEnder(sess.hubID, func() { s.release(cookie, sess) })
+	}
+	s.mu.Lock()
+	s.expireSessionsLocked()
+	s.sessions[cookie] = sess
 	s.mu.Unlock()
 
 	s.log.Printf("gp: %q authenticated, assigned %s", req.User, addr)
@@ -298,8 +316,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (LoginRequ
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return LoginRequest{}, false
 	}
-	pass, ok := s.cfg.Users[req.User]
-	if !ok || !userdb.Verify(pass, req.Password) {
+	if !userdb.Check(s.cfg.Users, req.User, req.Password) {
 		s.log.Warnf("gp: login failed for %q", req.User)
 		http.Error(w, "Invalid username or password", http.StatusForbidden)
 		return LoginRequest{}, false
@@ -421,15 +438,13 @@ func (s *Server) serveTunnel(conn net.Conn, reader io.Reader, query string) {
 		_ = conn.Close()
 		return
 	}
-	if _, err := conn.Write([]byte(TunnelStart)); err != nil {
-		_ = conn.Close()
-		return
-	}
 	s.runSSLLink(conn, reader, sess, cookie)
 }
 
 // runSSLLink serves one SSL tunnel until it ends, releasing the session on the
-// way out.
+// way out. It claims the session before it answers: a client told its tunnel
+// started may open another at once, and if that one claimed the session first,
+// this one would replace it and outlive it.
 func (s *Server) runSSLLink(conn net.Conn, reader io.Reader, sess *session, cookie string) {
 	link := newLink(conn, reader, s.tun, s.log)
 	link.ownsTUN = false
@@ -454,12 +469,22 @@ func (s *Server) runSSLLink(conn net.Conn, reader io.Reader, sess *session, cook
 	// and received as it, so the next user handed that address shared it.
 	prev, _ := sess.link.(*tunnelLink)
 	sess.link = link
-	s.links[na] = link
 	s.mu.Unlock()
 	if prev != nil {
 		s.log.Printf("gp: a second tunnel for %s replaces the first", sess.addr)
 		_ = prev.Close()
 	}
+	// Packets are routed here only once the client has its answer, so none
+	// reaches it ahead of the marker. A failed write ends the link below, the
+	// same way as any other end.
+	if _, err := conn.Write([]byte(TunnelStart)); err != nil {
+		_ = conn.Close()
+	}
+	s.mu.Lock()
+	if sess.link == clientLink(link) {
+		s.links[na] = link
+	}
+	s.mu.Unlock()
 	s.log.Printf("gp: tunnel up for %s over TLS", sess.addr)
 
 	go link.readLoop()
@@ -680,7 +705,15 @@ func (s *Server) release(cookie string, sess *session) {
 		}
 		s.cfg.Pool.Release(sess.addr)
 		s.gate.Done()
+		s.closeSession(sess, "disconnected")
 	})
+}
+
+// closeSession ends sess's client.SessionHub session, if it has one.
+func (s *Server) closeSession(sess *session, reason string) {
+	if sess.hubID != 0 && s.cfg.Sessions != nil {
+		s.cfg.Sessions.CloseSession(sess.hubID, reason, time.Time{})
+	}
 }
 
 // expireSessionsLocked drops sessions that never took a data path. The caller
@@ -705,6 +738,7 @@ func (s *Server) expireSessionsLocked() {
 		expired.releaseOnce.Do(func() {
 			s.cfg.Pool.Release(expired.addr)
 			s.gate.Done()
+			s.closeSession(expired, "expired")
 		})
 	}
 }

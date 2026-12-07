@@ -143,6 +143,16 @@ proposal — note that a strongSwan built before OpenSSL 3.5 knows the keyword b
 has no implementation behind it and answers INVALID_SYNTAX. What this does and
 does not protect is in [`doc/security.md`](../security.md).
 
+## Clients that vanish
+
+A client that sleeps, loses its network or crashes sends no Delete. The server
+notices: after `-dpd-delay` seconds (default 30) with nothing authenticated from
+a client, IKE or ESP, it sends the RFC 7296 liveness check, and after
+`-dpd-timeout` more seconds (default 150) of silence it ends the client's IKE SA
+and returns its address to the pool. `-dpd-delay 0` turns the checks off. Stock
+OS clients, strongSwan and veepin's own client all answer the check. An IKE
+handshake that never completes is forgotten after 30 seconds.
+
 ## Roaming (MOBIKE)
 
 The server supports MOBIKE (RFC 4555), so a client that changes network — phone
